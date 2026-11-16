@@ -1915,8 +1915,14 @@ def _apply_changes(context, checkpoint: str, mode: str) -> None:
 
     if not checkpoint:
         return
+    note = ""
     if mode == "undone":
-        scene_changes.revert(checkpoint)
+        result = scene_changes.revert(checkpoint)
+        if getattr(result, "status", "ok") == "partial":
+            mode = "partial"
+        elif getattr(result, "status", "") == "missing":
+            mode = "missing"
+        note = str(getattr(result, "note", "") or "")
     else:
         scene_changes.keep(checkpoint)
     chat = _chat()
@@ -1932,6 +1938,8 @@ def _apply_changes(context, checkpoint: str, mode: str) -> None:
     for item in items:
         if item.get("role") == "changes" and str(item.get("checkpoint") or "") == checkpoint:
             item["resolved"] = mode
+            if note:
+                item["text"] = note
             if mode == "undone":
                 item["text"] = "Откатили"
                 item["lines"] = []

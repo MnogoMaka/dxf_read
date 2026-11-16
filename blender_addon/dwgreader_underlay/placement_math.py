@@ -7,7 +7,7 @@ import struct
 import sys
 import zlib
 from bisect import bisect_right
-from math import atan2, cos, hypot, pi, sin
+from math import atan2, cos, floor, hypot, pi, sin
 from pathlib import Path
 
 
@@ -746,17 +746,35 @@ def cluster_boxes(
 
     distance = max(float(gap), 0.0)
     limit = distance * distance
-    active: list[int] = []
-    for left in sorted(range(count), key=lambda index: (boxes[index][0], index)):
-        ax0, ay0, ax1, ay1 = boxes[left]
-        active = [index for index in active if boxes[index][2] >= ax0 - distance]
-        for right in active:
-            bx0, by0, bx1, by1 = boxes[right]
-            dx = max(0.0, ax0 - bx1, bx0 - ax1)
-            dy = max(0.0, ay0 - by1, by0 - ay1)
-            if dx * dx + dy * dy <= limit:
-                unite(left, right)
-        active.append(left)
+    # Клетка покрывает расширенный прямоугольник, поэтому большой ящик на границе не теряется.
+    cell = max(distance, 1.0)
+    grid: dict[tuple[int, int], list[int]] = {}
+
+    def covered_cells(box: tuple[float, float, float, float]):
+        x0, y0, x1, y1 = box
+        ix0 = int(floor((min(x0, x1) - distance) / cell))
+        iy0 = int(floor((min(y0, y1) - distance) / cell))
+        ix1 = int(floor((max(x0, x1) + distance) / cell))
+        iy1 = int(floor((max(y0, y1) + distance) / cell))
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                yield ix, iy
+
+    for left, box in enumerate(boxes):
+        ax0, ay0, ax1, ay1 = box
+        seen: set[int] = set()
+        for slot in covered_cells(box):
+            for right in grid.get(slot, ()):
+                if right in seen:
+                    continue
+                seen.add(right)
+                bx0, by0, bx1, by1 = boxes[right]
+                dx = max(0.0, ax0 - bx1, bx0 - ax1)
+                dy = max(0.0, ay0 - by1, by0 - ay1)
+                if dx * dx + dy * dy <= limit:
+                    unite(left, right)
+        for slot in covered_cells(box):
+            grid.setdefault(slot, []).append(left)
 
     groups: dict[int, list[int]] = {}
     for index in range(count):
@@ -1319,8 +1337,46 @@ def _geometry_parts(geometry) -> list:
     return []
 
 
+_CALC_CACHE: dict[str, dict] = {"cover": {}, "points": {}}
+
+
+def _begin_calc() -> None:
+    _CALC_CACHE["cover"].clear()
+    _CALC_CACHE["points"].clear()
+
+
+def _end_calc() -> None:
+    _begin_calc()
+
+
+def _cover(geometry):
+    """Один buffer на геометрию в пределах расчёта, а не на каждую попытку.
+
+    В кэше остаётся сама геометрия: иначе id() освобождённого объекта
+    может достаться другому полигону и вернуть чужое покрытие.
+    """
+    cache = _CALC_CACHE["cover"]
+    key = id(geometry)
+    found = cache.get(key)
+    if found is None:
+        buffered = geometry.buffer(1e-3)
+        if len(cache) > 64:
+            cache.clear()
+        cache[key] = (geometry, buffered)
+        return buffered
+    return found[1]
+
+
 def _candidate_points(polygon, limit: int = 8) -> list[tuple[float, float, float]]:
-    """Точки внутри полигона, сначала самые дальние от границы."""
+    """Точки внутри полигона, сначала самые дальние от границы.
+
+    chosen хранит (x, y, distance). При проверке соседства распаковываются x и y, не y и distance.
+    """
+    cache = _CALC_CACHE["points"]
+    key = (id(polygon), int(limit))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached[1]
     Point, _polygon, _union, _prep = _shapely()
     min_x, min_y, max_x, max_y = polygon.bounds
     span = max(max_x - min_x, max_y - min_y, 1.0)
@@ -1353,12 +1409,17 @@ def _candidate_points(polygon, limit: int = 8) -> list[tuple[float, float, float
     found.sort(reverse=True)
     chosen: list[tuple[float, float, float]] = []
     for distance, _center_bias, x, y in found:
-        if any(hypot(x - other_x, y - other_y) < step * 0.75 for _other, other_x, other_y in chosen):
+        # (x, y, distance) — координаты это первые два числа, не y и distance.
+        if any(hypot(x - other_x, y - other_y) < step * 0.75 for other_x, other_y, _distance in chosen):
             continue
         chosen.append((x, y, distance))
         if len(chosen) >= limit:
             break
-    return chosen or [(best_x, best_y, found[0][0])]
+    chosen = chosen or [(best_x, best_y, found[0][0])]
+    if len(cache) > 64:
+        cache.clear()
+    cache[key] = (polygon, chosen)
+    return chosen
 
 
 def _compose_spec(asset: dict) -> dict:
@@ -1390,7 +1451,7 @@ def _try_sit(spec: dict, point: tuple[float, float], angle: float, orientation: 
     gap, safety = equipment_quads(
         spec["width"], spec["depth"], spec["clearance"], angle, point,
     )
-    if not usable.buffer(1e-3).covers(polygon(safety)):
+    if not _cover(usable).covers(polygon(safety)):
         return None
     for other in placed:
         if quads_overlap(gap, other["gap"]) or quads_overlap(safety, other["safety"]):
@@ -1472,11 +1533,13 @@ def _feasible_seats(
 ) -> list[tuple[float, dict]]:
     """Сид начинает вдоль стороны или поперёк. Второй поворот — только если первый не влез."""
     if axis is not None:
-        along = _collect_seats(spec, pocket, usable, placed, _facing_pair(axis, "A"))
-        across = _collect_seats(spec, pocket, usable, placed, _facing_pair(orientation_angle(axis, "B"), "B"))
-        first, second = (across, along) if across_first else (along, across)
+        along_angles = _facing_pair(axis, "A")
+        across_angles = _facing_pair(orientation_angle(axis, "B"), "B")
+        first_angles, second_angles = (across_angles, along_angles) if across_first else (along_angles, across_angles)
+        first = _collect_seats(spec, pocket, usable, placed, first_angles)
         if first:
             return first
+        second = _collect_seats(spec, pocket, usable, placed, second_angles)
         if second:
             return second
     rectangle = minimum_rectangle([(float(x), float(y)) for x, y in pocket.exterior.coords])
@@ -1582,7 +1645,7 @@ def _urn_beside(
     for sign in signs:
         point = (pose["x"] + tangent[0] * shift * sign, pose["y"] + tangent[1] * shift * sign)
         gap, _safety = equipment_quads(urn_width, urn_depth, (0.0, 0.0, 0.0, 0.0), angle, point)
-        if not ground.buffer(1e-3).covers(polygon(gap)):
+        if not _cover(ground).covers(polygon(gap)):
             continue
         if any(quads_overlap(gap, other) for other in blocked):
             continue
@@ -1625,7 +1688,7 @@ def _free_midpoint(
             float(start[1]) + uy * distance + inward[1] * inset,
         )
         gap, _safety = equipment_quads(width, depth, (0.0, 0.0, 0.0, 0.0), angle, point)
-        if not ground.buffer(1e-3).covers(polygon(gap)):
+        if not _cover(ground).covers(polygon(gap)):
             continue
         if any(quads_overlap(gap, other) for other in blocked):
             continue
@@ -2141,6 +2204,17 @@ def compose_playground(
         for spec in specs:
             spec["clearance"] = scale_clearance(spec["clearance"], zone)
     rng = random.Random(int(seed))
+    _begin_calc()
+    try:
+        return _compose_playground_body(
+            vertices, faces, specs, blocked, rng, seed, bench, mode,
+        )
+    finally:
+        _end_calc()
+
+
+def _compose_playground_body(vertices, faces, specs, blocked, rng, seed, bench, mode) -> dict:
+    empty = {"items": [], "benches": [], "urns": [], "hero_missing": False}
     usable = _Triangles(vertices, faces).geometry
     if blocked and blocked[1]:
         obstacles = _Triangles(*blocked).geometry

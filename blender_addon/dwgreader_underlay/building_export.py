@@ -1324,10 +1324,16 @@ def blend_path() -> Path:
 
 
 def _building_collection(scene):
-    collection = bpy.data.collections.get(BUILDING_COLLECTION)
+    from .build_scene import _OWNER_KEY, _scene_token, owned_collection
+
+    collection = owned_collection(BUILDING_COLLECTION, scene)
     if collection is None:
         collection = bpy.data.collections.new(BUILDING_COLLECTION)
-    if collection.name not in scene.collection.children:
+        try:
+            collection[_OWNER_KEY] = _scene_token(scene)
+        except Exception:
+            pass
+    if scene is not None and collection.name not in scene.collection.children:
         scene.collection.children.link(collection)
     return collection
 
@@ -1467,7 +1473,9 @@ def _group_of(obj) -> str:
 
 
 def buildings_in(scene) -> list:
-    collection = bpy.data.collections.get(BUILDING_COLLECTION)
+    from .build_scene import owned_collection
+
+    collection = owned_collection(BUILDING_COLLECTION, scene)
     if collection is None:
         return []
     return [obj for obj in collection.objects if building_modifier(obj) is not None]
@@ -2384,12 +2392,17 @@ def _place_islands(context, islands, template=None, auto: bool = False):
     return made, first_error
 
 
-def clear_auto_buildings() -> None:
-    """Удаляет дома прошлой авторасстановки. Дом, поставленный кнопкой, остаётся."""
-    collection = bpy.data.collections.get(BUILDING_COLLECTION)
+def clear_auto_buildings(scene=None) -> None:
+    """Удаляет автодома только целевой сцены. Ручной дом и другая сцена остаются."""
+    from .build_scene import cow_scene_collection, owned_collection, resolve_scene, _delete_object, _linked_elsewhere
+
+    scene = resolve_scene(scene)
+    collection = owned_collection(BUILDING_COLLECTION, scene)
     if collection is None:
         return
-    for obj in list(collection.objects):
+    if scene is not None and _linked_elsewhere(collection, scene):
+        collection = cow_scene_collection(collection, scene)
+    for obj in list(getattr(collection, "all_objects", collection.objects)):
         try:
             auto = bool(obj.get("dwgreader_auto"))
         except ReferenceError:
@@ -2397,10 +2410,7 @@ def clear_auto_buildings() -> None:
         if not auto:
             continue
         _drop_clip(obj)
-        mesh = obj.data
-        bpy.data.objects.remove(obj, do_unlink=True)
-        if mesh is not None and getattr(mesh, "users", 1) == 0 and isinstance(mesh, bpy.types.Mesh):
-            bpy.data.meshes.remove(mesh)
+        _delete_object(obj, scene)
 
 
 def _id_numbers(source, name: str) -> list[float]:
@@ -2446,9 +2456,9 @@ def place_auto_buildings(context) -> str:
     scene = getattr(context, "scene", None)
     if scene is None or not bool(getattr(scene, "dwgreader_auto_buildings", False)):
         return ""
-    from .build_scene import ROOT_NAME
+    from .build_scene import ROOT_NAME, owned_collection
 
-    root = bpy.data.collections.get(ROOT_NAME)
+    root = owned_collection(ROOT_NAME, scene)
     if root is None:
         return ""
 

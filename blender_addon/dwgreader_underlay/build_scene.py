@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 from pathlib import Path
 
@@ -65,7 +66,10 @@ def _unlink_from_parents(collection: bpy.types.Collection) -> None:
             parent.children.unlink(collection)
 
 
-def _remove_collection(collection: bpy.types.Collection) -> None:
+def _remove_collection(collection: bpy.types.Collection, scene=None) -> None:
+    if scene is not None and _linked_elsewhere(collection, scene):
+        _unlink_collection_from_scene(collection, scene)
+        return
     _unlink_from_parents(collection)
     try:
         bpy.data.collections.remove(collection, do_unlink=True)
@@ -73,19 +77,35 @@ def _remove_collection(collection: bpy.types.Collection) -> None:
         bpy.data.collections.remove(collection)
 
 
-def unlink_tree(collection: bpy.types.Collection) -> None:
+def unlink_tree(collection: bpy.types.Collection, scene=None) -> None:
     for child in list(collection.children):
-        unlink_tree(child)
-        if child.name in collection.children:
-            collection.children.unlink(child)
-        _remove_collection(child)
+        if scene is not None and _linked_elsewhere(child, scene):
+            try:
+                if child.name in collection.children:
+                    collection.children.unlink(child)
+            except ReferenceError:
+                pass
+            continue
+        unlink_tree(child, scene)
+        try:
+            if child.name in collection.children:
+                collection.children.unlink(child)
+        except ReferenceError:
+            pass
+        _remove_collection(child, scene)
     for obj in list(collection.objects):
-        _delete_object(obj)
+        _delete_object(obj, scene)
 
 
-def _delete_object(obj: bpy.types.Object) -> None:
-    mesh = obj.data
+def _delete_object(obj: bpy.types.Object, scene=None) -> None:
+    if scene is not None and _object_elsewhere(obj, scene):
+        _unlink_object_from_exclusive(obj, scene)
+        return
+    mesh = getattr(obj, "data", None)
+    shared_mesh = scene is not None and _mesh_used_elsewhere(mesh, obj, scene)
     bpy.data.objects.remove(obj, do_unlink=True)
+    if shared_mesh:
+        return
     if mesh is not None and getattr(mesh, "users", 1) == 0 and isinstance(mesh, bpy.types.Mesh):
         bpy.data.meshes.remove(mesh)
 
@@ -98,34 +118,37 @@ def _is_underlay_collection(collection: bpy.types.Collection, name: str) -> bool
     )
 
 
-def remove_root(name: str) -> None:
-    """Удаляет прежнюю подложку, в том числе копии SITE_UNDERLAY.001 и объекты вне коллекции."""
+def remove_root(name: str, scene=None) -> None:
+    """Удаляет подложку только из целевой сцены.
+
+    Имя SITE_UNDERLAY и свойство dxf_layer сами по себе объект не удаляют:
+    он должен входить в дерево этой сцены и в этот импорт.
+    """
+    scene = resolve_scene(scene)
     clear_sheet_cache()
-    for obj in list(bpy.data.objects):
-        if "dxf_layer" in obj.keys():
-            _delete_object(obj)
-    for collection in list(bpy.data.collections):
+    for root in _underlay_roots(name, scene):
         try:
-            matched = _is_underlay_collection(collection, name)
-        except ReferenceError:
-            continue
-        if not matched:
-            continue
-        try:
-            unlink_tree(collection)
-            _remove_collection(collection)
+            release_tree(root, scene)
         except ReferenceError:
             continue
     layer = getattr(bpy.context, "view_layer", None)
     if layer is not None:
-        layer.update()
+        try:
+            layer.update()
+        except Exception:
+            return
 
 
 def reset_root(name: str, scene: bpy.types.Scene | None = None) -> bpy.types.Collection:
-    remove_root(name)
+    scene = resolve_scene(scene)
+    remove_root(name, scene)
     root = bpy.data.collections.new(name)
-    target = scene or bpy.context.scene
-    target.collection.children.link(root)
+    if scene is not None and getattr(scene, "collection", None) is not None:
+        try:
+            root[_OWNER_KEY] = _scene_token(scene)
+        except Exception:
+            pass
+        scene.collection.children.link(root)
     return root
 
 
@@ -160,10 +183,8 @@ def _surface_image(filename: str):
     return image
 
 
-def _flat_material(name: str, rgba: tuple[float, float, float, float]) -> bpy.types.Material:
-    material = bpy.data.materials.get(name)
-    if material is None:
-        material = bpy.data.materials.new(name)
+def _flat_material(name: str, rgba: tuple[float, float, float, float], scene=None) -> bpy.types.Material:
+    material = _material_for_edit(name, scene)
     material.use_nodes = True
     material.diffuse_color = rgba
     principled = _shader_node(material.node_tree, "BSDF_PRINCIPLED")
@@ -179,10 +200,8 @@ def _flat_material(name: str, rgba: tuple[float, float, float, float]) -> bpy.ty
     return material
 
 
-def _textured_material(name: str, rgba: tuple[float, float, float, float], image) -> bpy.types.Material:
-    material = bpy.data.materials.get(name)
-    if material is None:
-        material = bpy.data.materials.new(name)
+def _textured_material(name: str, rgba: tuple[float, float, float, float], image, scene=None) -> bpy.types.Material:
+    material = _material_for_edit(name, scene)
     material.use_nodes = True
     material.diffuse_color = rgba
     tree = material.node_tree
@@ -207,13 +226,15 @@ def _textured_material(name: str, rgba: tuple[float, float, float, float], image
     return material
 
 
-def ensure_material(category: str, color: list[float], texture_key: str | None = None) -> bpy.types.Material:
+def ensure_material(
+    category: str, color: list[float], texture_key: str | None = None, scene=None,
+) -> bpy.types.Material:
     rgba = _rgba(color)
     spec = SURFACE_TEXTURES.get(texture_key or "")
     image = _surface_image(spec[0]) if spec else None
     if image is None:
-        return _flat_material(f"MAT_{safe_name(category, 'fill')}", rgba)
-    return _textured_material(f"MAT_{safe_name(texture_key, 'fill')}", rgba, image)
+        return _flat_material(f"MAT_{safe_name(category, 'fill')}", rgba, scene)
+    return _textured_material(f"MAT_{safe_name(texture_key, 'fill')}", rgba, image, scene)
 
 
 def assign_plan_uv(mesh, tile_m: float) -> None:
@@ -318,7 +339,9 @@ SHEET_GAP_M = 200.0
 _SHEET_CACHE: dict[str, object] = {"key": None, "groups": []}
 _PARK_KEY = "dwgreader_parked_name"
 _BUILD_ROOT_KEY = "dwgreader_build_root"
+_OWNER_KEY = "dwgreader_owner_scene"
 _MATERIAL_INPUTS = ("Base Color", "Roughness", "Specular IOR Level", "Emission Color", "Emission Strength")
+_ACTIVE_SCENE: contextvars.ContextVar = contextvars.ContextVar("dwgreader_active_scene", default=None)
 
 
 def clear_sheet_cache() -> None:
@@ -442,25 +465,28 @@ def frame_objects(
 
 
 def drop_objects(objects: list[bpy.types.Object], root: bpy.types.Collection | None = None) -> int:
+    scene = resolve_scene()
+    if root is not None and scene is not None and _linked_elsewhere(root, scene):
+        root = cow_scene_collection(root, scene)
     removed = 0
     for obj in objects:
         try:
-            _delete_object(obj)
+            _delete_object(obj, scene)
             removed += 1
         except ReferenceError:
             continue
     if root is not None:
-        _prune_empty(root)
+        _prune_empty(root, scene)
     clear_sheet_cache()
     return removed
 
 
-def _prune_empty(collection: bpy.types.Collection) -> None:
+def _prune_empty(collection: bpy.types.Collection, scene=None) -> None:
     for child in list(collection.children):
-        _prune_empty(child)
+        _prune_empty(child, scene)
         try:
             if not child.objects and not child.children:
-                bpy.data.collections.remove(child, do_unlink=True)
+                _remove_collection(child, scene)
         except ReferenceError:
             continue
 
@@ -517,7 +543,7 @@ def build(
 
         parts = layer_parts(layer, vertices, faces, split_mode, part_gap_m)
         texture_key = surface_texture_key(layer.get("texture"))
-        material = ensure_material(category, color, texture_key)
+        material = ensure_material(category, color, texture_key, scene)
         textured = texture_key is not None and material.name == f"MAT_{safe_name(texture_key, 'fill')}"
         tile_m = SURFACE_TEXTURES[texture_key][1] if textured else None
         rgb = (list(color) + [0.55, 0.55, 0.55])[:3]
@@ -569,8 +595,13 @@ def _update_view() -> None:
 def _link_new_root(name: str, scene: bpy.types.Scene | None) -> bpy.types.Collection:
     root = bpy.data.collections.new(name)
     root[_BUILD_ROOT_KEY] = name
-    target = scene or bpy.context.scene
-    target.collection.children.link(root)
+    target = resolve_scene(scene)
+    if target is not None and getattr(target, "collection", None) is not None:
+        try:
+            root[_OWNER_KEY] = _scene_token(target)
+        except Exception:
+            pass
+        target.collection.children.link(root)
     return root
 
 
@@ -593,15 +624,337 @@ def _collection_tree(root: bpy.types.Collection):
             continue
 
 
-def _underlay_roots(name: str) -> list[bpy.types.Collection]:
-    roots = []
-    for collection in list(bpy.data.collections):
+class bind_scene:
+    """Фиксирует сцену на входе операции, чтобы вложенный код не брал context.scene повторно."""
+
+    def __init__(self, scene) -> None:
+        self.scene = scene
+        self._token = None
+
+    def __enter__(self):
+        self._token = _ACTIVE_SCENE.set(self.scene)
+        return self.scene
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._token is not None:
+            _ACTIVE_SCENE.reset(self._token)
+        return False
+
+
+def resolve_scene(scene=None):
+    if scene is not None:
+        return scene
+    active = _ACTIVE_SCENE.get()
+    if active is not None:
+        return active
+    context = getattr(bpy, "context", None)
+    return getattr(context, "scene", None)
+
+
+def _scene_token(scene) -> str:
+    if scene is None:
+        return ""
+    current = None
+    try:
+        current = scene[_OWNER_KEY]
+    except Exception:
+        current = None
+    if not current:
         try:
+            current = scene.get(_OWNER_KEY)
+        except Exception:
+            current = getattr(scene, _OWNER_KEY, None)
+    if current:
+        return str(current)
+    token = f"dwg-{id(scene):x}"
+    try:
+        scene[_OWNER_KEY] = token
+    except Exception:
+        try:
+            setattr(scene, _OWNER_KEY, token)
+        except Exception:
+            pass
+    return token
+
+
+def _scenes() -> list:
+    raw = getattr(getattr(bpy, "data", None), "scenes", ()) or ()
+    try:
+        return list(raw)
+    except TypeError:
+        return []
+
+
+def _collection_linked_in(collection, scene) -> bool:
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None or collection is None:
+        return False
+    try:
+        for current in _collection_tree(master):
+            if current == collection:
+                return True
+    except ReferenceError:
+        return False
+    return False
+
+
+def _linked_elsewhere(collection, scene) -> bool:
+    if collection is None or scene is None:
+        return False
+    for other in _scenes():
+        if other is scene:
+            continue
+        if _collection_linked_in(collection, other):
+            return True
+    return False
+
+
+def _object_linked_in_scene(obj, scene) -> bool:
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None or obj is None:
+        return False
+    for collection in _collection_tree(master):
+        objects = getattr(collection, "objects", ())
+        try:
+            if obj in objects:
+                return True
+        except TypeError:
+            continue
+    return False
+
+
+def _object_elsewhere(obj, scene) -> bool:
+    if obj is None or scene is None:
+        return False
+    for other in _scenes():
+        if other is scene:
+            continue
+        if _object_linked_in_scene(obj, other):
+            return True
+    return False
+
+
+def _mesh_used_elsewhere(mesh, owner, scene) -> bool:
+    if mesh is None or scene is None:
+        return False
+    for obj in list(bpy.data.objects):
+        if obj is owner or getattr(obj, "data", None) is not mesh:
+            continue
+        if _object_elsewhere(obj, scene):
+            return True
+    return False
+
+
+def _material_elsewhere(material, scene) -> bool:
+    if material is None or scene is None:
+        return False
+    for other in _scenes():
+        if other is scene:
+            continue
+        master = getattr(other, "collection", None)
+        if master is None:
+            continue
+        for collection in _collection_tree(master):
+            for obj in list(getattr(collection, "objects", ()) or ()):
+                data = getattr(obj, "data", None)
+                materials = getattr(data, "materials", None)
+                if not materials:
+                    continue
+                try:
+                    if material in materials:
+                        return True
+                except TypeError:
+                    continue
+    return False
+
+
+def _material_for_edit(name: str, scene=None):
+    scene = resolve_scene(scene)
+    material = bpy.data.materials.get(name)
+    if material is None:
+        return bpy.data.materials.new(name)
+    if scene is not None and _material_elsewhere(material, scene):
+        return bpy.data.materials.new(name)
+    return material
+
+
+def _unlink_collection_from_scene(collection, scene) -> None:
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None or collection is None:
+        return
+    try:
+        if collection.name in master.children:
+            master.children.unlink(collection)
+    except ReferenceError:
+        return
+    for parent in list(_collection_tree(master)):
+        if parent == collection:
+            continue
+        try:
+            if collection.name in parent.children:
+                parent.children.unlink(collection)
+        except ReferenceError:
+            continue
+
+
+def _unlink_object_from_exclusive(obj, scene) -> None:
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return
+    for collection in list(_collection_tree(master)):
+        if _linked_elsewhere(collection, scene):
+            continue
+        try:
+            if obj in collection.objects:
+                collection.objects.unlink(obj)
+        except (ReferenceError, TypeError):
+            continue
+
+
+def _copy_id_props(source, target) -> None:
+    try:
+        keys = list(source.keys())
+    except Exception:
+        return
+    for key in keys:
+        if key in {_PARK_KEY, _BUILD_ROOT_KEY, _OWNER_KEY}:
+            continue
+        try:
+            target[key] = source[key]
+        except Exception:
+            continue
+
+
+def _duplicate_collection_tree(collection):
+    copy = bpy.data.collections.new(collection.name)
+    _copy_id_props(collection, copy)
+    for obj in list(collection.objects):
+        try:
+            copy.objects.link(obj)
+        except RuntimeError:
+            continue
+    for child in list(collection.children):
+        copy.children.link(_duplicate_collection_tree(child))
+    return copy
+
+
+def cow_scene_collection(collection, scene):
+    """Сцена получает свою копию иерархии. Общие объекты другой сцены не переписываются."""
+    scene = resolve_scene(scene)
+    copy = _duplicate_collection_tree(collection)
+    if scene is not None:
+        try:
+            copy[_OWNER_KEY] = _scene_token(scene)
+        except Exception:
+            pass
+        _unlink_collection_from_scene(collection, scene)
+        master = getattr(scene, "collection", None)
+        if master is not None and copy.name not in master.children:
+            master.children.link(copy)
+    return copy
+
+
+def release_tree(collection, scene=None) -> None:
+    """Убирает дерево из целевой сцены. Общая коллекция другой сцены остаётся на месте."""
+    scene = scene if scene is not None else resolve_scene()
+    if scene is not None and _linked_elsewhere(collection, scene):
+        _unlink_collection_from_scene(collection, scene)
+        return
+    unlink_tree(collection, scene)
+    _remove_collection(collection, scene)
+
+
+def _block_by_pointer(library, pointer: str):
+    for block in list(library):
+        try:
+            if str(int(block.as_pointer())) == str(pointer):
+                return block
+        except ReferenceError:
+            continue
+    return None
+
+
+def _in_any_scene(collection) -> bool:
+    return any(_collection_linked_in(collection, scene) for scene in _scenes())
+
+
+def _belongs_to_attempt(collection, scene) -> bool:
+    if scene is None:
+        return True
+    if _collection_linked_in(collection, scene):
+        return True
+    return not _linked_elsewhere(collection, scene) and not _in_any_scene(collection)
+
+
+def owned_collection(name: str, scene=None):
+    """Коллекция целевой сцены. Глобальное имя без проверки дерева сцены не подходит."""
+    scene = resolve_scene(scene)
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return None
+    token = _scene_token(scene)
+    exact = None
+    prefixed = None
+    foreign = None
+    for collection in _collection_tree(master):
+        if collection == master:
+            continue
+        try:
+            child_name = collection.name
+            owner = str(collection.get(_OWNER_KEY) or "")
+        except ReferenceError:
+            continue
+        matches = child_name == name or child_name.startswith(f"{name}.")
+        if not matches:
+            continue
+        if owner and owner != token:
+            foreign = foreign or collection
+            continue
+        if child_name == name and exact is None:
+            exact = collection
+            break
+        if prefixed is None:
+            prefixed = collection
+    return exact or prefixed or foreign
+
+
+def _nested_under_match(collection, scene, predicate) -> bool:
+    master = scene.collection
+    for parent in _collection_tree(master):
+        if parent == collection or parent == master:
+            continue
+        try:
+            if not predicate(parent):
+                continue
+        except ReferenceError:
+            continue
+        if collection in list(_collection_tree(parent)) and collection != parent:
+            return True
+    return False
+
+
+def _underlay_roots(name: str, scene=None) -> list:
+    scene = resolve_scene(scene)
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return []
+    found = []
+    for collection in _collection_tree(master):
+        if collection == master:
+            continue
+        try:
+            if _PARK_KEY in collection.keys():
+                continue
             matched = _is_underlay_collection(collection, name)
         except ReferenceError:
             continue
         if matched:
-            roots.append(collection)
+            found.append(collection)
+    roots = []
+    for collection in found:
+        if _nested_under_match(collection, scene, lambda item: item in found):
+            continue
+        roots.append(collection)
     return roots
 
 
@@ -627,51 +980,173 @@ def _rename_parked(block, library, taken: set[str]) -> str:
     raise RuntimeError(f"Не удалось освободить имя {original}")
 
 
-def _park_underlay(name: str, parked: list[tuple[str, str]]) -> None:
-    """Прячет текущую подложку под другими именами, чтобы новая собралась, не стирая её."""
-    taken: set[str] = set()
-    seen: set[int] = set()
+def _park_exclusive_tree(root, parked: list, taken: set[str], scene, rename_meshes: bool) -> None:
     objects = []
-    for root in _underlay_roots(name):
+    seen: set[int] = set()
+    try:
+        found = list(root.all_objects)
+    except ReferenceError:
+        found = []
+    for obj in found:
         try:
-            found = list(root.all_objects)
-        except ReferenceError:
-            continue
-        for obj in found:
-            try:
-                pointer = int(obj.as_pointer())
-            except ReferenceError:
-                continue
-            if pointer in seen:
-                continue
-            seen.add(pointer)
-            objects.append(obj)
-    for obj in list(bpy.data.objects):
-        try:
-            marked = "dxf_layer" in obj.keys()
             pointer = int(obj.as_pointer())
         except ReferenceError:
             continue
-        if not marked or pointer in seen:
+        if pointer in seen or _object_elsewhere(obj, scene):
             continue
         seen.add(pointer)
         objects.append(obj)
     for obj in objects:
         parked.append(("object", _rename_parked(obj, bpy.data.objects, taken)))
         mesh = obj.data if isinstance(getattr(obj, "data", None), bpy.types.Mesh) else None
-        if mesh is not None and _PARK_KEY not in mesh.keys():
-            parked.append(("mesh", _rename_parked(mesh, bpy.data.meshes, taken)))
-    seen_collections: set[int] = set()
-    for root in _underlay_roots(name):
-        for collection in _collection_tree(root):
+        if not rename_meshes or mesh is None or _PARK_KEY in mesh.keys():
+            continue
+        if _mesh_used_elsewhere(mesh, obj, scene):
+            continue
+        parked.append(("mesh", _rename_parked(mesh, bpy.data.meshes, taken)))
+    for collection in _collection_tree(root):
+        try:
+            if _PARK_KEY in collection.keys():
+                continue
+        except ReferenceError:
+            continue
+        parked.append(("collection", _rename_parked(collection, bpy.data.collections, taken)))
+
+
+def _park_underlay(name: str, parked: list, scene=None) -> None:
+    """Прячет подложку целевой сцены, не трогая другую сцену и объекты вне импорта."""
+    scene = resolve_scene(scene)
+    taken: set[str] = set()
+    for root in _underlay_roots(name, scene):
+        if scene is not None and _linked_elsewhere(root, scene):
+            parked.append(("scene-link", str(int(root.as_pointer()))))
+            _unlink_collection_from_scene(root, scene)
+            continue
+        _park_exclusive_tree(root, parked, taken, scene, rename_meshes=True)
+
+
+def park_named_roots(scene, name: str, parked: list) -> None:
+    """Прячет корневую коллекцию сцены (расстановка), чтобы она не была препятствием."""
+    scene = resolve_scene(scene)
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return
+    taken: set[str] = set()
+    for child in list(master.children):
+        try:
+            child_name = child.name
+        except ReferenceError:
+            continue
+        if child_name != name and not child_name.startswith(f"{name}."):
+            continue
+        if _linked_elsewhere(child, scene):
+            parked.append(("scene-link", str(int(child.as_pointer()))))
+            _unlink_collection_from_scene(child, scene)
+            continue
+        _park_exclusive_tree(child, parked, taken, scene, rename_meshes=False)
+
+
+def park_flagged_objects(scene, collection_name: str, flag: str, parked: list) -> None:
+    """Снимает помеченные объекты со сцены до успешной замены. Ручные объекты остаются."""
+    scene = resolve_scene(scene)
+    collection = owned_collection(collection_name, scene)
+    if collection is None or scene is None:
+        return
+    if _linked_elsewhere(collection, scene):
+        collection = cow_scene_collection(collection, scene)
+    objects = list(getattr(collection, "all_objects", ()) or collection.objects)
+    for obj in objects:
+        try:
+            if not bool(obj.get(flag)):
+                continue
+            obj_ptr = str(int(obj.as_pointer()))
+        except ReferenceError:
+            continue
+        shared = _object_elsewhere(obj, scene)
+        holders = []
+        for holder in _collection_tree(getattr(scene, "collection", collection)):
             try:
-                pointer = int(collection.as_pointer())
-            except ReferenceError:
+                if obj in holder.objects and not _linked_elsewhere(holder, scene):
+                    holders.append(holder)
+            except (ReferenceError, TypeError):
                 continue
-            if pointer in seen_collections:
+        if not holders:
+            continue
+        for holder in holders:
+            try:
+                holder.objects.unlink(obj)
+            except (ReferenceError, RuntimeError):
                 continue
-            seen_collections.add(pointer)
-            parked.append(("collection", _rename_parked(collection, bpy.data.collections, taken)))
+            kind = "auto-keep" if shared else "auto-object"
+            parked.append((kind, f"{obj_ptr}|{str(int(holder.as_pointer()))}"))
+
+
+def scene_collection_pointers(scene) -> set[str]:
+    found: set[str] = set()
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return found
+    for collection in _collection_tree(master):
+        try:
+            found.add(str(int(collection.as_pointer())))
+        except ReferenceError:
+            continue
+    return found
+
+
+def drop_new_scene_roots(scene, keep: set[str]) -> None:
+    """Удаляет коллекции, появившиеся в сцене после снимка. Общие данные не стирает."""
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return
+    fresh = []
+    for child in list(master.children):
+        try:
+            pointer = str(int(child.as_pointer()))
+        except ReferenceError:
+            continue
+        if pointer not in keep:
+            fresh.append(child)
+    for child in fresh:
+        try:
+            release_tree(child, scene)
+        except ReferenceError:
+            continue
+
+
+def flagged_pointers(scene, collection_name: str, flag: str) -> set[str]:
+    collection = owned_collection(collection_name, scene)
+    if collection is None:
+        return set()
+    found: set[str] = set()
+    objects = list(getattr(collection, "all_objects", ()) or collection.objects)
+    for obj in objects:
+        try:
+            if bool(obj.get(flag)):
+                found.add(str(int(obj.as_pointer())))
+        except ReferenceError:
+            continue
+    return found
+
+
+def drop_new_flagged(scene, collection_name: str, flag: str, keep: set[str]) -> None:
+    collection = owned_collection(collection_name, scene)
+    if collection is None:
+        return
+    objects = list(getattr(collection, "all_objects", ()) or collection.objects)
+    for obj in objects:
+        try:
+            if not bool(obj.get(flag)):
+                continue
+            pointer = str(int(obj.as_pointer()))
+        except ReferenceError:
+            continue
+        if pointer in keep:
+            continue
+        try:
+            _delete_object(obj, scene)
+        except (ReferenceError, RuntimeError):
+            continue
 
 
 def _library(kind: str):
@@ -682,8 +1157,31 @@ def _library(kind: str):
     return bpy.data.collections
 
 
-def _unpark(parked: list[tuple[str, str]]) -> None:
+def _relink_pointer(payload: str) -> None:
+    obj_ptr, col_ptr = payload.split("|", 1)
+    obj = _block_by_pointer(bpy.data.objects, obj_ptr)
+    collection = _block_by_pointer(bpy.data.collections, col_ptr)
+    if obj is None or collection is None:
+        return
+    try:
+        if obj not in collection.objects:
+            collection.objects.link(obj)
+    except (ReferenceError, RuntimeError):
+        return
+
+
+def _unpark(parked: list, scene=None) -> None:
+    scene = resolve_scene(scene)
     for kind, name in reversed(parked):
+        if kind == "scene-link":
+            collection = _block_by_pointer(bpy.data.collections, name)
+            master = getattr(scene, "collection", None) if scene is not None else None
+            if collection is not None and master is not None and collection.name not in master.children:
+                master.children.link(collection)
+            continue
+        if kind in {"auto-object", "auto-keep"}:
+            _relink_pointer(name)
+            continue
         try:
             block = _library(kind).get(name)
         except ReferenceError:
@@ -700,7 +1198,12 @@ def _unpark(parked: list[tuple[str, str]]) -> None:
             pass
 
 
-def _discard_parked(parked: list[tuple[str, str]]) -> None:
+def restore_parked(parked: list, scene=None) -> None:
+    _unpark(parked, scene)
+
+
+def _discard_parked(parked: list, scene=None) -> None:
+    scene = resolve_scene(scene)
     for kind, name in parked:
         if kind != "object":
             continue
@@ -711,10 +1214,19 @@ def _discard_parked(parked: list[tuple[str, str]]) -> None:
         if obj is None:
             continue
         try:
-            _delete_object(obj)
+            _delete_object(obj, scene)
         except (ReferenceError, RuntimeError):
             continue
     for kind, name in parked:
+        if kind == "auto-object":
+            obj = _block_by_pointer(bpy.data.objects, name.split("|", 1)[0])
+            if obj is None:
+                continue
+            try:
+                _delete_object(obj, scene)
+            except (ReferenceError, RuntimeError):
+                continue
+            continue
         if kind != "mesh":
             continue
         try:
@@ -730,23 +1242,28 @@ def _discard_parked(parked: list[tuple[str, str]]) -> None:
             collection = bpy.data.collections.get(name)
             if collection is None:
                 continue
-            unlink_tree(collection)
-            _remove_collection(collection)
+            unlink_tree(collection, scene)
+            _remove_collection(collection, scene)
         except (ReferenceError, RuntimeError):
             continue
 
 
-def _discard_fresh_underlay(root_name: str) -> None:
+def discard_parked(parked: list, scene=None) -> None:
+    _discard_parked(parked, scene)
+
+
+def _discard_fresh_underlay(root_name: str, scene=None) -> None:
+    scene = resolve_scene(scene)
     for collection in list(bpy.data.collections):
         try:
             fresh = collection.get(_BUILD_ROOT_KEY) == root_name and _PARK_KEY not in collection.keys()
         except ReferenceError:
             continue
-        if not fresh:
+        if not fresh or not _belongs_to_attempt(collection, scene):
             continue
         try:
-            unlink_tree(collection)
-            _remove_collection(collection)
+            unlink_tree(collection, scene)
+            _remove_collection(collection, scene)
         except ReferenceError:
             continue
 
@@ -798,30 +1315,107 @@ def _remove_unused_materials_except(kept: set[str]) -> None:
         bpy.data.materials.remove(material)
 
 
-def _claim_root_name(root_name: str) -> None:
+def _claim_root_name(root_name: str, scene=None) -> None:
+    scene = resolve_scene(scene)
+    fresh = None
     for collection in list(bpy.data.collections):
         try:
             if collection.get(_BUILD_ROOT_KEY) != root_name or _PARK_KEY in collection.keys():
                 continue
         except ReferenceError:
             continue
-        if collection.name != root_name:
-            collection.name = root_name
-        try:
-            del collection[_BUILD_ROOT_KEY]
-        except KeyError:
-            pass
+        if not _belongs_to_attempt(collection, scene):
+            continue
+        fresh = collection
+        break
+    if fresh is None:
         return
+    holder = bpy.data.collections.get(root_name)
+    blocked = (
+        holder is not None
+        and holder is not fresh
+        and scene is not None
+        and (_linked_elsewhere(holder, scene) or _collection_linked_in(holder, scene) is False and _in_any_scene(holder))
+    )
+    if fresh.name != root_name and not blocked:
+        fresh.name = root_name
+    if scene is not None:
+        try:
+            fresh[_OWNER_KEY] = _scene_token(scene)
+        except Exception:
+            pass
+    try:
+        del fresh[_BUILD_ROOT_KEY]
+    except KeyError:
+        pass
 
 
-def _rollback_underlay(root_name: str, parked: list[tuple[str, str]], materials: dict[str, tuple]) -> None:
-    _discard_fresh_underlay(root_name)
+def _rollback_underlay(root_name: str, parked: list, materials: dict[str, tuple], scene=None) -> None:
+    scene = resolve_scene(scene)
+    _discard_fresh_underlay(root_name, scene)
     _update_view()
     _remove_unused_materials_except(set(materials))
     _restore_materials(materials)
-    _unpark(parked)
+    _unpark(parked, scene)
     clear_sheet_cache()
     _update_view()
+
+
+class UnderlaySwap:
+    """Подмена подложки фиксируется только вызовом commit. Ошибка вызывает rollback."""
+
+    def __init__(self, root_name: str, parked: list, materials: dict[str, tuple], scene) -> None:
+        self.root_name = root_name
+        self.parked = parked
+        self.materials = materials
+        self.scene = scene
+        self.done = False
+
+    def commit(self) -> None:
+        if self.done:
+            return
+        _discard_parked(self.parked, self.scene)
+        _claim_root_name(self.root_name, self.scene)
+        clear_sheet_cache()
+        _update_view()
+        self.done = True
+
+    def rollback(self) -> None:
+        if self.done:
+            return
+        _rollback_underlay(self.root_name, self.parked, self.materials, self.scene)
+        self.done = True
+
+
+def stage_underlay(
+    json_path: Path,
+    part_gap_m: float = LAYER_PART_GAP_M,
+    split_mode: str = "polygon",
+    by_type: bool = True,
+    scene: bpy.types.Scene | None = None,
+) -> tuple[int, UnderlaySwap]:
+    """Собирает новую подложку, не удаляя прежнюю, пока вызывающий не вызовет commit."""
+    payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    root_name = str(payload.get("root_collection") or ROOT_NAME)
+    scene = resolve_scene(scene)
+    materials = _snapshot_materials()
+    parked: list = []
+    try:
+        clear_sheet_cache()
+        _park_underlay(root_name, parked, scene)
+        count = build(
+            Path(json_path),
+            part_gap_m,
+            split_mode=split_mode,
+            by_type=by_type,
+            scene=scene,
+            root_name=root_name,
+            clear_existing=False,
+        )
+    except Exception:
+        _rollback_underlay(root_name, parked, materials, scene)
+        raise
+    return count, UnderlaySwap(root_name, parked, materials, scene)
 
 
 def commit_underlay(
@@ -835,27 +1429,12 @@ def commit_underlay(
 
     Если сборка падает, прежние объекты остаются на своих именах.
     """
-    payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    root_name = str(payload.get("root_collection") or ROOT_NAME)
-    materials = _snapshot_materials()
-    parked: list[tuple[str, str]] = []
-    try:
-        clear_sheet_cache()
-        _park_underlay(root_name, parked)
-        count = build(
-            Path(json_path),
-            part_gap_m,
-            split_mode=split_mode,
-            by_type=by_type,
-            scene=scene,
-            root_name=root_name,
-            clear_existing=False,
-        )
-    except Exception:
-        _rollback_underlay(root_name, parked, materials)
-        raise
-    _discard_parked(parked)
-    _claim_root_name(root_name)
-    clear_sheet_cache()
-    _update_view()
+    count, swap = stage_underlay(
+        json_path,
+        part_gap_m,
+        split_mode=split_mode,
+        by_type=by_type,
+        scene=scene,
+    )
+    swap.commit()
     return count

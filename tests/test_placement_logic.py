@@ -113,11 +113,13 @@ class PlaygroundSeedTests(unittest.TestCase):
                 "_placement_collection": lambda _kind: None,
                 "_replace_owned": lambda *_args, **_kwargs: None,
                 "_layout_bench": lambda _context: (None, None),
+                "_safety_scale": lambda _context: 0.75,
             },
         )
         context = SimpleNamespace(scene=SimpleNamespace(dwgreader_play_seed=73))
         module["_fill_playground_on"](context, [], [], "zone", blocked=())
         self.assertEqual(calls[0]["seed"], 73)
+        self.assertEqual(calls[0]["clearance_scale"], 0.75)
 
 
 class BenchReplacementTests(unittest.TestCase):
@@ -166,6 +168,7 @@ class PlaygroundScaleTests(unittest.TestCase):
             globals_={
                 "bpy": bpy,
                 "ROOT_NAME": "SITE_PLACEMENT",
+                "_scene_collection": lambda _name: root,
                 "_validate_playground": lambda _context, current: validated.append(current) or False,
                 "_status": lambda _context, text: statuses.append(text),
             },

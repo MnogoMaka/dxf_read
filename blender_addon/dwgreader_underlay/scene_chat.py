@@ -28,9 +28,24 @@ RESPONSES_URL = "https://api.openai.com/v1/responses"
 MAX_ROUNDS = 12
 MAX_MESSAGES = 30
 MAX_CHATS = 40
-_JOB: dict = {"done": False, "error": "", "text": "", "image": "", "tools": [], "entries": []}
+_JOB: dict = {
+    "id": 0,
+    "active": False,
+    "done": False,
+    "error": "",
+    "text": "",
+    "image": "",
+    "tools": [],
+    "entries": [],
+    "scene_key": "",
+    "chat_id": "",
+    "filepath": "",
+}
 _OUTGOING: list[str] = []
 _LIVE: dict = {"text": "", "tool": "", "tools": [], "summary": ""}
+_OBSERVED = {"scene_key": "", "filepath": "", "stamp": None}
+_TOOL_ACTIVE = False
+_SCENE_KEY = "dwgreader_scene_key"
 _PORT = {"at": 0.0, "open": False}
 _TRANSCRIPT: list = []
 _DISABLED: set[str] = set()
@@ -625,7 +640,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
             method="POST",
         )
         try:
-            response = urllib.request.urlopen(request, timeout=READ_TIMEOUT)
+            response = _urlopen(request, READ_TIMEOUT)
         except urllib.error.HTTPError as error:
             raw = error.read().decode("utf-8", "replace")
             code = _error_code(raw)
@@ -838,7 +853,145 @@ def _present(result) -> tuple[str, str | None]:
     return _as_text(result), None
 
 
+def scene_key(scene) -> str:
+    """Ключ сцены переживает переименование и позволяет заметить удаление."""
+    if scene is None:
+        return ""
+    try:
+        current = str(scene.get(_SCENE_KEY) or "")
+    except Exception:
+        current = str(getattr(scene, _SCENE_KEY, "") or "")
+    if current:
+        return current
+    current = uuid.uuid4().hex
+    try:
+        scene[_SCENE_KEY] = current
+    except Exception:
+        try:
+            setattr(scene, _SCENE_KEY, current)
+        except Exception:
+            pass
+    return current
+
+
+def _stored_scene_key(scene) -> str:
+    try:
+        return str(scene.get(_SCENE_KEY) or "")
+    except Exception:
+        return str(getattr(scene, _SCENE_KEY, "") or "")
+
+
+def find_scene(key: str):
+    if not key:
+        return None
+    try:
+        scenes = list(bpy.data.scenes)
+    except Exception:
+        return None
+    for scene in scenes:
+        try:
+            if _stored_scene_key(scene) == key:
+                return scene
+        except ReferenceError:
+            continue
+    return None
+
+
+def job_busy() -> bool:
+    return bool(_JOB.get("active"))
+
+
+def begin_job(scene) -> int:
+    if _JOB.get("active"):
+        return 0
+    _JOB["id"] = int(_JOB.get("id") or 0) + 1
+    _JOB["active"] = True
+    _JOB["done"] = False
+    _JOB["error"] = ""
+    _JOB["text"] = ""
+    _JOB["image"] = ""
+    _JOB["tools"] = []
+    _JOB["entries"] = []
+    _JOB["scene_key"] = scene_key(scene)
+    _JOB["chat_id"] = str(getattr(scene, "dwgreader_chat_id", "") or "")
+    _JOB["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    _OBSERVED["scene_key"] = _JOB["scene_key"]
+    _OBSERVED["filepath"] = _JOB["filepath"]
+    _OBSERVED["stamp"] = None
+    return int(_JOB["id"])
+
+
+def store_job(job_id: int, **fields) -> None:
+    if _JOB.get("id") != job_id or not _JOB.get("active"):
+        return
+    _JOB.update(fields)
+    _JOB["done"] = True
+
+
+def release_job(job_id: int) -> None:
+    if _JOB.get("id") != job_id:
+        return
+    _JOB["active"] = False
+    _JOB["done"] = False
+
+
+def _job_scene_current() -> bool:
+    expected = str(_JOB.get("scene_key") or "")
+    if not expected or not _JOB.get("active"):
+        return True
+    filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    if filepath != str(_JOB.get("filepath") or ""):
+        return False
+    observed = str(_OBSERVED.get("scene_key") or "")
+    if not observed:
+        return True
+    return observed == expected
+
+
+def _observe_scene() -> None:
+    context = getattr(bpy, "context", None)
+    scene = getattr(context, "scene", None) if context is not None else None
+    _OBSERVED["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    _OBSERVED["scene_key"] = scene_key(scene) if scene is not None else ""
+    if scene is None or _TOOL_ACTIVE or not _JOB.get("active"):
+        return
+    stamp = _scene_stamp(scene)
+    previous = _OBSERVED.get("stamp")
+    _OBSERVED["stamp"] = stamp
+    if previous is not None and previous != stamp:
+        scene_changes.mark_user_conflict()
+
+
+def _scene_stamp(scene) -> tuple:
+    total = 0
+    count = 0
+    for obj in list(getattr(scene, "objects", []) or []):
+        count += 1
+        try:
+            loc = obj.matrix_world.translation
+            total += int(float(loc.x) * 100) + int(float(loc.y) * 100) * 13 + int(float(loc.z) * 100) * 17
+            rot = obj.rotation_euler
+            total += int(float(rot.z) * 100)
+            total += int(float(obj.scale.x) * 100)
+        except Exception:
+            continue
+        if count >= 400:
+            break
+    return count, total
+
+
 def _run_tool(name: str, args: dict) -> tuple[str, str | None]:
+    global _TOOL_ACTIVE
+    if not _job_scene_current():
+        raise ChatError("Сцена изменилась. Команды остановлены, чтобы не менять другую сцену.")
+    _TOOL_ACTIVE = True
+    try:
+        return _dispatch_tool(name, args)
+    finally:
+        _TOOL_ACTIVE = False
+
+
+def _dispatch_tool(name: str, args: dict) -> tuple[str, str | None]:
     spec = _BY_NAME.get(name)
     if spec is None:
         return f"Неизвестный инструмент {name}", None
@@ -1731,8 +1884,24 @@ def _redraw_view() -> None:
 
 
 def _finish_timer():
-    scene = bpy.context.scene if bpy.context else None
+    _observe_scene()
+    if not _JOB.get("active"):
+        return None
+    job_id = int(_JOB.get("id") or 0)
+    filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    if filepath != str(_JOB.get("filepath") or ""):
+        origin = find_scene(str(_JOB.get("scene_key") or ""))
+        if origin is not None:
+            try:
+                origin.dwgreader_chat_busy = False
+                origin.dwgreader_status = "Файл сменился. Ответ не записан"
+            except ReferenceError:
+                pass
+        release_job(job_id)
+        return None
+    scene = find_scene(str(_JOB.get("scene_key") or ""))
     if scene is None:
+        release_job(job_id)
         return None
     try:
         if not _JOB.get("done"):
@@ -1740,6 +1909,7 @@ def _finish_timer():
             return 0.4
         scene.dwgreader_chat_busy = False
     except ReferenceError:
+        release_job(job_id)
         return None
     items = load_log(scene)
     entries = [entry for entry in (_JOB.get("entries") or []) if isinstance(entry, dict)]
@@ -1754,12 +1924,25 @@ def _finish_timer():
             if _JOB.get("image"):
                 entry["image"] = _JOB["image"]
             entries.append(entry)
-    card = scene_changes.take_result()
+    card = scene_changes.take_result(scene)
     if card:
         entries.append(card)
-    items.extend(entries)
-    save_log(scene, items)
-    _JOB["done"] = False
+    original_chat = str(_JOB.get("chat_id") or "")
+    current_chat = str(getattr(scene, "dwgreader_chat_id", "") or "")
+    if original_chat and current_chat and original_chat != current_chat:
+        saved = load_chat(original_chat) or items
+        saved.extend(entries)
+        try:
+            store_chat(original_chat, saved)
+        except OSError:
+            pass
+        scene.dwgreader_status = "Ответ записан в исходный чат"
+    else:
+        if original_chat and hasattr(scene, "dwgreader_chat_id"):
+            scene.dwgreader_chat_id = original_chat
+        items.extend(entries)
+        save_log(scene, items)
+    release_job(job_id)
     _LIVE["text"] = ""
     _LIVE["tool"] = ""
     _LIVE["summary"] = ""
@@ -1775,6 +1958,7 @@ def _worker(
     user_text: str,
     user_images: list | None = None,
     api: dict | None = None,
+    job_id: int = 0,
 ) -> None:
     global _TRANSCRIPT
     _LIVE["text"] = ""
@@ -1785,24 +1969,20 @@ def _worker(
     try:
         text, image = complete_turn(token, model, history, user_text, user_images=user_images, api=api)
     except ChatError as error:
-        _JOB["error"] = str(error)
-        _JOB["text"] = ""
-        _JOB["image"] = ""
-        _JOB["tools"] = list(_LIVE.get("tools") or [])
-        _JOB["entries"] = list(_TRANSCRIPT)
+        store_job(
+            job_id, error=str(error), text="", image="",
+            tools=list(_LIVE.get("tools") or []), entries=list(_TRANSCRIPT),
+        )
     except Exception as error:
-        _JOB["error"] = str(error)
-        _JOB["text"] = ""
-        _JOB["image"] = ""
-        _JOB["tools"] = list(_LIVE.get("tools") or [])
-        _JOB["entries"] = list(_TRANSCRIPT)
+        store_job(
+            job_id, error=str(error), text="", image="",
+            tools=list(_LIVE.get("tools") or []), entries=list(_TRANSCRIPT),
+        )
     else:
-        _JOB["error"] = ""
-        _JOB["text"] = text
-        _JOB["image"] = image
-        _JOB["tools"] = list(_LIVE.get("tools") or [])
-        _JOB["entries"] = list(_TRANSCRIPT)
-    _JOB["done"] = True
+        store_job(
+            job_id, error="", text=text, image=image,
+            tools=list(_LIVE.get("tools") or []), entries=list(_TRANSCRIPT),
+        )
 
 
 class DWGREADER_OT_chat_send(Operator):
@@ -1813,8 +1993,12 @@ class DWGREADER_OT_chat_send(Operator):
 
     def execute(self, context):
         scene = context.scene
-        if scene.dwgreader_chat_busy:
+        if job_busy():
+            scene.dwgreader_status = "Уже выполняется другой запрос"
+            self.report({"WARNING"}, "Уже выполняется другой запрос")
             return {"CANCELLED"}
+        if scene.dwgreader_chat_busy:
+            scene.dwgreader_chat_busy = False
         prefs = _prefs(context)
         reason = login_hint(prefs)
         if reason:
@@ -1851,18 +2035,20 @@ class DWGREADER_OT_chat_send(Operator):
         _clear_draft(scene)
         scene.dwgreader_status = "Запрос к ChatGPT…" if chatgpt else "Запрос к модели…"
         scene_changes.arm(scene)
+        job_id = begin_job(scene)
+        if not job_id:
+            scene.dwgreader_status = "Уже выполняется другой запрос"
+            self.report({"WARNING"}, "Уже выполняется другой запрос")
+            return {"CANCELLED"}
         scene.dwgreader_chat_busy = True
         _CANCEL.clear()
-        _JOB["done"] = False
-        _JOB["tools"] = []
-        _JOB["entries"] = []
         _LIVE["text"] = ""
         _LIVE["tool"] = ""
         _LIVE["tools"] = []
         _LIVE["summary"] = ""
         threading.Thread(
             target=_worker,
-            args=(token, chosen_model(prefs), history[:-1], text, images, api),
+            args=(token, chosen_model(prefs), history[:-1], text, images, api, job_id),
             daemon=True,
         ).start()
         if not bpy.app.timers.is_registered(_finish_timer):
@@ -1878,7 +2064,9 @@ class DWGREADER_OT_chat_stop(Operator):
 
     def execute(self, context):
         _CANCEL.set()
-        context.scene.dwgreader_status = "Останавливаю ответ…"
+        scene = find_scene(str(_JOB.get("scene_key") or "")) or context.scene
+        if scene is not None:
+            scene.dwgreader_status = "Останавливаю ответ…"
         return {"FINISHED"}
 
 

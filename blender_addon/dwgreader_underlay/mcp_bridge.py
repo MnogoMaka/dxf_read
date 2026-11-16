@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import socket
 from typing import Any
@@ -24,28 +25,51 @@ def port_open(host: str = HOST, port: int = PORT, timeout: float = 0.4) -> bool:
 
 
 def _read_json(sock: socket.socket, timeout: float) -> dict[str, Any]:
-    chunks: list[bytes] = []
+    """Читает один JSON-объект. Неполный UTF-8 на границе пакета не рвёт ответ."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    parts: list[str] = []
     sock.settimeout(timeout)
     while True:
         try:
             chunk = sock.recv(8192)
         except socket.timeout as error:
-            if chunks:
-                break
+            pending = decoder.getstate()[0]
+            if parts or pending:
+                raise BridgeError("Ответ MCP оборвался") from error
             raise BridgeError("MCP не ответил вовремя") from error
         if not chunk:
-            if not chunks:
+            try:
+                tail = decoder.decode(b"", final=True)
+            except UnicodeDecodeError as error:
+                raise BridgeError("Ответ MCP оборвался на неполном символе") from error
+            if tail:
+                parts.append(tail)
+            if not parts:
                 raise BridgeError("Соединение с MCP закрыто")
             break
-        chunks.append(chunk)
         try:
-            payload = json.loads(b"".join(chunks).decode("utf-8"))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
-            raise BridgeError("MCP вернул не объект")
-        return payload
-    raise BridgeError("Ответ MCP оборвался")
+            parts.append(decoder.decode(chunk, final=False))
+        except UnicodeDecodeError as error:
+            raise BridgeError("MCP прислал неверный UTF-8") from error
+        payload = _json_object("".join(parts))
+        if payload is not None:
+            return payload
+    payload = _json_object("".join(parts))
+    if payload is None:
+        raise BridgeError("Ответ MCP оборвался")
+    return payload
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        raise BridgeError("MCP вернул не объект")
+    return payload
 
 
 def send_command(

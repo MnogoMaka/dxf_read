@@ -56,12 +56,23 @@ _reload_stale_modules()
 from . import building_export, chatgpt_auth, install_support, placement, scene_chat
 from .build_scene import (
     SHEET_GAP_M,
+    bind_scene,
     commit_underlay,
+    discard_parked,
+    drop_new_flagged,
+    drop_new_scene_roots,
     drop_objects,
+    flagged_pointers,
     frame_objects,
+    owned_collection,
+    park_flagged_objects,
+    park_named_roots,
     remove_root,
+    restore_parked,
+    scene_collection_pointers,
     sheet_groups,
     sheet_size,
+    stage_underlay,
 )
 from .install_support import (
     ODA_DOWNLOAD_URL,
@@ -1462,7 +1473,7 @@ class DWGREADER_OT_sheet(Operator):
     )
 
     def execute(self, context):
-        root = bpy.data.collections.get(UNDERLAY_ROOT)
+        root = owned_collection(UNDERLAY_ROOT, context.scene)
         if root is None:
             self.report({"ERROR"}, "Подложки в сцене нет")
             return {"CANCELLED"}
@@ -1527,11 +1538,16 @@ class DWGREADER_OT_cancel_import(Operator):
 
     @classmethod
     def poll(cls, context):
-        return not context.window_manager.dwgreader_busy and bpy.data.collections.get(UNDERLAY_ROOT) is not None
+        return not context.window_manager.dwgreader_busy and owned_collection(UNDERLAY_ROOT, context.scene) is not None
 
     def execute(self, context):
-        remove_root(UNDERLAY_ROOT)
-        placement.clear_placement()
+        if _REPLACE["active"]:
+            _REPLACE["cancel"] = True
+            context.scene.dwgreader_status = "Отмена сборки. Прежняя подложка сохранится"
+            return {"FINISHED"}
+        remove_root(UNDERLAY_ROOT, context.scene)
+        placement.clear_placement(context.scene)
+        building_export.clear_auto_buildings(context.scene)
         context.scene.dwgreader_step = 2 if len(context.scene.dwgreader_selected) else 1
         context.scene.dwgreader_status = "Подложка удалена"
         return {"FINISHED"}
@@ -1786,7 +1802,7 @@ def _step_ready(scene, step: int) -> bool:
         return True
     if step == 2:
         return bool(len(scene.dwgreader_selected)) and scene.dwgreader_classified == scene.dwgreader_source != ""
-    return bpy.data.collections.get(UNDERLAY_ROOT) is not None
+    return owned_collection(UNDERLAY_ROOT, scene) is not None
 
 
 def _draw_back(layout, label: str) -> None:
@@ -2142,7 +2158,7 @@ def _draw_sheets(layout, context, root) -> None:
 
 def _draw_step_result(layout, context) -> None:
     scene = context.scene
-    root = bpy.data.collections.get(UNDERLAY_ROOT)
+    root = owned_collection(UNDERLAY_ROOT, scene)
     if root is None:
         layout.label(text="Подложки в сцене нет")
         return
@@ -2493,38 +2509,111 @@ def _fit_status(text: str, limit: int = 180) -> str:
     return head[:room].rstrip() + " " + tail
 
 
+_REPLACE = {"active": False, "cancel": False}
+
+
 def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_message: str | None = None) -> None:
-    """Сборка после завершения оператора. Иначе Blender откатывает удаление старой подложки."""
+    """Сборка после оператора. Старая подложка и расстановка живут до успешной подмены."""
+    work = {
+        "phase": "read",
+        "swap": None,
+        "parked": [],
+        "kept_roots": set(),
+        "kept_autos": set(),
+        "source": "",
+        "count": 0,
+        "pruned": (0, 0, 0),
+        "stage": "чтение JSON",
+    }
+
+    def fail(scene, exc) -> None:
+        swap = work["swap"]
+        if swap is not None:
+            swap.rollback()
+            work["swap"] = None
+        drop_new_scene_roots(scene, work["kept_roots"])
+        drop_new_flagged(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["kept_autos"])
+        restore_parked(work["parked"], scene)
+        work["parked"] = []
+        _REPLACE["active"] = False
+        scene.dwgreader_status = f"Ошибка ({work['stage']}): {exc}. Прежняя подложка сохранена."[:180]
 
     def run() -> None:
         import time as clock
 
         scene = bpy.data.scenes.get(scene_name)
         if scene is None:
+            _REPLACE["active"] = False
             return None
-        try:
-            placement.clear_placement()
-            building_export.clear_auto_buildings()
-            if not json_path:
-                remove_root(UNDERLAY_ROOT)
-                if empty_message:
-                    scene.dwgreader_status = empty_message[:180]
+        if not json_path:
+            with bind_scene(scene):
+                placement.clear_placement(scene)
+                building_export.clear_auto_buildings(scene)
+                remove_root(UNDERLAY_ROOT, scene)
+            if empty_message:
+                scene.dwgreader_status = empty_message[:180]
+            try:
+                bpy.ops.ed.undo_push(message="Подложка DWG")
+            except Exception:
+                pass
+            return None
+        if work["phase"] == "read":
+            _REPLACE["active"] = True
+            _REPLACE["cancel"] = False
+            try:
+                work["source"] = Path(json_path).read_text(encoding="utf-8")
+                json.loads(work["source"])
+                with bind_scene(scene):
+                    work["stage"] = "сохранение прежней сцены"
+                    park_named_roots(scene, placement.ROOT_NAME, work["parked"])
+                    park_flagged_objects(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["parked"])
+                    work["kept_roots"] = scene_collection_pointers(scene)
+                    work["kept_autos"] = flagged_pointers(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto")
+                    work["stage"] = "сборка подложки"
+                    scene.dwgreader_status = "Сборка подложки"
+                    count, swap = _stage_underlay_for(Path(json_path), scene)
+                    work["count"] = count
+                    work["swap"] = swap
+                    work["pruned"] = _prune_small_sheets(scene)
+                    if _REPLACE["cancel"]:
+                        raise RuntimeError("отменено")
+            except Exception as exc:
+                fail(scene, exc)
                 return None
-            count = build_underlay(Path(json_path), scene)
-            pruned = _prune_small_sheets(scene)
-            if pruned[1]:
-                count = max(count - pruned[1], 0)
-            placed = ""
-            base = bpy.context
-            if base is not None:
-                holder = base if getattr(base, "scene", None) is scene else _SceneHolder(base, scene)
-                try:
-                    placed = placement.furnish_underlay(holder)
-                except Exception as exc:
-                    placed = f"Расстановка не завершилась: {exc}"
+            work["phase"] = "place"
+            scene.dwgreader_status = "Расстановка"
+            return 0.01
+        try:
+            if _REPLACE["cancel"]:
+                raise RuntimeError("отменено")
+            if Path(json_path).read_text(encoding="utf-8") != work["source"]:
+                raise RuntimeError("исходный JSON изменился")
+            with bind_scene(scene):
+                work["stage"] = "расстановка"
+                placed = ""
+                placed_ok = True
+                base = bpy.context
+                if base is not None:
+                    holder = base if getattr(base, "scene", None) is scene else _SceneHolder(base, scene)
+                    placed, placed_ok = placement.furnish_underlay(holder)
+                if not placed_ok:
+                    raise RuntimeError(placed or "новая расстановка не создана")
+                if _REPLACE["cancel"]:
+                    raise RuntimeError("отменено")
+                work["stage"] = "подмена"
+                swap = work["swap"]
+                swap.commit()
+                work["swap"] = None
+                discard_parked(work["parked"], scene)
+                work["parked"] = []
         except Exception as exc:
-            scene.dwgreader_status = f"Ошибка сборки: {exc}"
+            fail(scene, exc)
             return None
+        _REPLACE["active"] = False
+        count = work["count"]
+        pruned = work["pruned"]
+        if pruned[1]:
+            count = max(count - pruned[1], 0)
         scene.dwgreader_build_seconds = max(clock.time() - _BUILD_STARTED, 0.0) if _BUILD_STARTED else 0.0
         scene.dwgreader_step = 3
         status = f"Готово: объектов в сцене {count}"
@@ -2546,7 +2635,7 @@ def _prune_small_sheets(scene) -> tuple[int, int, int]:
     """Мелкие чертежи до расстановки. Возвращает (групп убрано, объектов убрано, групп осталось)."""
     if not bool(getattr(scene, "dwgreader_auto_prune_sheets", False)):
         return (0, 0, 0)
-    root = bpy.data.collections.get(UNDERLAY_ROOT)
+    root = owned_collection(UNDERLAY_ROOT, scene)
     if root is None:
         return (0, 0, 0)
     groups = sheet_groups(root, float(getattr(scene, "dwgreader_sheet_gap", SHEET_GAP_M)))
@@ -2562,19 +2651,24 @@ def _prune_small_sheets(scene) -> tuple[int, int, int]:
     return (len(drop_at), removed, kept)
 
 
-def build_underlay(json_path: Path, scene: bpy.types.Scene | None = None) -> int:
+def _stage_underlay_for(json_path: Path, scene):
     target = scene or bpy.context.scene
     prefs = _addon_prefs(bpy.context)
     if prefs is None:
-        return commit_underlay(json_path, scene=target)
-    gap = float(getattr(prefs, "layer_part_gap_m", 10.0))
-    return commit_underlay(
+        return stage_underlay(json_path, scene=target)
+    return stage_underlay(
         json_path,
-        gap,
+        float(getattr(prefs, "layer_part_gap_m", 10.0)),
         split_mode=str(getattr(prefs, "split_mode", "polygon") or "polygon"),
         by_type=bool(getattr(prefs, "by_type_collections", True)),
         scene=target,
     )
+
+
+def build_underlay(json_path: Path, scene: bpy.types.Scene | None = None) -> int:
+    count, swap = _stage_underlay_for(json_path, scene)
+    swap.commit()
+    return count
 
 
 CLASSES = (

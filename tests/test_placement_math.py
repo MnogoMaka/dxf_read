@@ -9,6 +9,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender_addon" / "
 
 import json
 
+def _groups(groups: list[list[int]]) -> list[tuple[int, ...]]:
+    return sorted(tuple(group) for group in groups)
+
+
+def _pairwise(boxes: list[tuple[float, float, float, float]], gap: float) -> list[list[int]]:
+    parent = list(range(len(boxes)))
+
+    def find(item: int) -> int:
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    limit = gap * gap
+    for left in range(len(boxes)):
+        ax0, ay0, ax1, ay1 = boxes[left]
+        for right in range(left + 1, len(boxes)):
+            bx0, by0, bx1, by1 = boxes[right]
+            dx = max(ax0 - bx1, bx0 - ax1, 0.0)
+            dy = max(ay0 - by1, by0 - ay1, 0.0)
+            if dx * dx + dy * dy <= limit:
+                parent[find(right)] = find(left)
+    groups: dict[int, list[int]] = {}
+    for index in range(len(boxes)):
+        groups.setdefault(find(index), []).append(index)
+    return sorted(groups.values(), key=lambda group: min(boxes[index][0] for index in group))
+
+
 from placement_math import (
     bench_path,
     tagged_mesh_parts,
@@ -21,6 +49,9 @@ from placement_math import (
     bench_island_keys,
     cluster_nearby_islands,
     glue_selected_islands,
+    _begin_calc,
+    _candidate_points,
+    _end_calc,
     compose_playground,
     equipment_quads,
     forward_angle,
@@ -142,6 +173,22 @@ class SheetClusterTests(unittest.TestCase):
         boxes = [(500.0, 0.0, 510.0, 10.0), (0.0, 0.0, 10.0, 10.0)]
         groups = cluster_boxes(boxes, 10.0)
         self.assertEqual(groups, [[1], [0]])
+
+    def test_grid_matches_pairwise_groups_including_borders(self) -> None:
+        boxes = [
+            (0.0, 0.0, 1.0, 1.0),
+            (1.0, 0.0, 2.0, 1.0),
+            (-2.0, -2.0, -1.0, -1.0),
+            (100.0, 0.0, 180.0, 40.0),
+            (179.2, 40.2, 181.0, 42.0),
+        ]
+        for gap in (0.0, 0.2, 1.5):
+            self.assertEqual(_groups(cluster_boxes(boxes, gap)), _groups(_pairwise(boxes, gap)))
+
+    def test_a_vertical_row_stays_one_group_when_the_gap_reaches(self) -> None:
+        boxes = [(0.0, index * 2.0, 1.0, index * 2.0 + 1.0) for index in range(30)]
+        self.assertEqual(cluster_boxes(boxes, 1.5), [list(range(30))])
+        self.assertEqual(len(cluster_boxes(boxes, 0.4)), 30)
 
     def test_sheets_below_three_quarters_of_the_largest_are_dropped(self) -> None:
         self.assertEqual(small_sheet_indexes([100, 80, 40]), [2])
@@ -881,6 +928,51 @@ class BuildingAreaUnitTests(unittest.TestCase):
             (20000.0, 0.0, 0.0), (40000.0, 0.0, 0.0), (40000.0, 10000.0, 0.0),
         ]
         self.assertEqual(footprint_longer_side(vertices, [(0, 1, 2), (0, 2, 3)]), 18000.0)
+
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        try:
+            from shapely.geometry import Point, Polygon, box
+        except ImportError:
+            self.skipTest("shapely is not installed")
+        self.Point = Point
+        self.Polygon = Polygon
+        self.box = box
+        _end_calc()
+
+    def _points(self, polygon, limit: int = 8):
+        _end_calc()
+        return _candidate_points(polygon, limit)
+
+    def test_spacing_shift_limit_and_repeat(self) -> None:
+        polygon = self.box(0, 0, 28, 28)
+        points = self._points(polygon, 8)
+        self.assertLessEqual(len(points), 8)
+        self.assertGreaterEqual(len(points), 2)
+        coords = [(round(x, 6), round(y, 6)) for x, y, _distance in points]
+        self.assertEqual(len(coords), len(set(coords)))
+        for index, (x, y, _distance) in enumerate(points):
+            self.assertTrue(polygon.covers(self.Point(x, y)))
+            for other_x, other_y, _distance in points[index + 1:]:
+                self.assertGreaterEqual(hypot(x - other_x, y - other_y), 0.75 - 1e-6)
+        shifted = self._points(self.box(100, 100, 128, 128), 8)
+        for left, right in zip(points, shifted):
+            self.assertAlmostEqual(left[0], right[0] - 100.0, places=5)
+            self.assertAlmostEqual(left[1], right[1] - 100.0, places=5)
+        self.assertEqual(points, self._points(polygon, 8))
+        self.assertLessEqual(len(self._points(polygon, 3)), 3)
+
+    def test_narrow_and_concave_points_stay_inside(self) -> None:
+        narrow = self.box(0, 0, 0.3, 8)
+        for x, y, _distance in self._points(narrow, 4):
+            self.assertTrue(narrow.buffer(1e-6).covers(self.Point(x, y)))
+        concave = self.Polygon([(0, 0), (10, 0), (10, 3), (3, 3), (3, 10), (0, 10)])
+        inside = self._points(concave, 6)
+        self.assertLessEqual(len(inside), 6)
+        self.assertTrue(inside)
+        for x, y, _distance in inside:
+            self.assertTrue(concave.covers(self.Point(x, y)))
 
 
 class AddonLoadTests(unittest.TestCase):

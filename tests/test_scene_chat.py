@@ -326,11 +326,15 @@ class LoopTests(unittest.TestCase):
             self.assertNotIn("qwen/qwen3-vl-30b-a3b-instruct", blob)
             self.assertNotIn("google/gemma-4-e4b", blob)
 
-    def test_rebuild_clears_placed_models_before_the_new_underlay(self) -> None:
+    def test_rebuild_keeps_the_previous_scene_until_replace_succeeds(self) -> None:
         source = (ADDON / "__init__.py").read_text(encoding="utf-8")
-        body = source.split("def _schedule_underlay_replace", 1)[1].split("def build_underlay", 1)[0]
-        self.assertLess(body.find("placement.clear_placement()"), body.find("build_underlay("))
-        self.assertLess(body.find("placement.clear_placement()"), body.find("furnish_underlay("))
+        body = source.split("def _schedule_underlay_replace", 1)[1].split("def _prune_small_sheets", 1)[0]
+        empty, replace = body.split("json.loads", 1)
+        self.assertIn("clear_placement", empty)
+        self.assertNotIn("clear_placement", replace)
+        self.assertLess(replace.find("if not placed_ok"), replace.find("Готово:"))
+        self.assertLess(replace.find("swap.commit()"), replace.find("Готово:"))
+        self.assertLess(replace.find("swap.rollback()"), replace.find("Готово:"))
 
     def test_status_keeps_the_building_skip_count(self) -> None:
         source = (ADDON / "__init__.py").read_text(encoding="utf-8")
@@ -868,6 +872,172 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertEqual(scene_chat.list_chats(), [])
         self.assertEqual(scene.dwgreader_chat_log, "[]")
         self.assertNotEqual(scene.dwgreader_chat_id, chat_id)
+
+
+class _BoundScene:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._props: dict = {}
+        self.dwgreader_chat_log = "[]"
+        self.dwgreader_chat_id = "chat-a"
+        self.dwgreader_chat_busy = False
+        self.dwgreader_status = ""
+        self.objects = []
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+    def __setitem__(self, key, value) -> None:
+        self._props[key] = value
+
+    def keys(self):
+        return self._props.keys()
+
+
+class JobBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bpy = scene_chat.bpy
+        self.changes = sys.modules["dwgreader_underlay.scene_changes"]
+        self.changes.clear_checkpoints()
+        scene_chat.release_job(int(scene_chat._JOB.get("id") or 0))
+        scene_chat._JOB["active"] = False
+        scene_chat._JOB["done"] = False
+        scene_chat._JOB["text"] = ""
+        scene_chat._CANCEL.clear()
+        self.scene_a = _BoundScene("A")
+        self.scene_b = _BoundScene("B")
+        self.scene_b.dwgreader_chat_id = "chat-b"
+        self.bpy.data = types.SimpleNamespace(scenes=[self.scene_a, self.scene_b], filepath="one.blend", objects=[])
+        self.bpy.context = types.SimpleNamespace(scene=self.scene_a, window_manager=types.SimpleNamespace(windows=[]))
+
+    def tearDown(self) -> None:
+        scene_chat._CANCEL.clear()
+        scene_chat._JOB["active"] = False
+        scene_chat._JOB["done"] = False
+
+    def test_reply_stays_on_the_scene_that_sent_it(self) -> None:
+        job_id = scene_chat.begin_job(self.scene_a)
+        self.scene_a.dwgreader_chat_busy = True
+        self.scene_a.name = "Renamed"
+        self.bpy.context.scene = self.scene_b
+        scene_chat.store_job(job_id, error="", text="ответ", image="", tools=[], entries=[])
+        self.assertIsNone(scene_chat._finish_timer())
+        log = json.loads(self.scene_a.dwgreader_chat_log)
+        self.assertEqual(log[-1]["text"], "ответ")
+        self.assertEqual(self.scene_b.dwgreader_chat_log, "[]")
+        self.assertFalse(self.scene_a.dwgreader_chat_busy)
+        self.assertFalse(scene_chat.job_busy())
+
+    def test_deleted_scene_and_other_file_do_not_receive_the_reply(self) -> None:
+        job_id = scene_chat.begin_job(self.scene_a)
+        self.scene_a.dwgreader_chat_busy = True
+        scene_chat.store_job(job_id, error="", text="потеря", image="", tools=[], entries=[])
+        self.bpy.data.scenes = [self.scene_b]
+        self.bpy.context.scene = self.scene_b
+        self.assertIsNone(scene_chat._finish_timer())
+        self.assertEqual(self.scene_b.dwgreader_chat_log, "[]")
+        self.assertFalse(scene_chat.job_busy())
+
+        fresh = scene_chat.begin_job(self.scene_a)
+        self.scene_a.dwgreader_chat_busy = True
+        self.bpy.data.scenes = [self.scene_a, self.scene_b]
+        scene_chat.store_job(fresh, error="", text="чужой файл", image="", tools=[], entries=[])
+        self.bpy.data.filepath = "other.blend"
+        self.bpy.context.scene = self.scene_b
+        self.assertIsNone(scene_chat._finish_timer())
+        self.assertEqual(self.scene_a.dwgreader_chat_log, "[]")
+        self.assertEqual(self.scene_b.dwgreader_chat_log, "[]")
+        self.assertFalse(self.scene_a.dwgreader_chat_busy)
+        self.assertFalse(scene_chat.job_busy())
+
+    def test_second_job_is_rejected_and_a_late_result_is_ignored(self) -> None:
+        first = scene_chat.begin_job(self.scene_a)
+        operator = scene_chat.DWGREADER_OT_chat_send()
+        operator.report = lambda _level, _message: None
+        operator.execute(self.bpy.context)
+        self.assertEqual(self.scene_a.dwgreader_status, "Уже выполняется другой запрос")
+        self.assertEqual(scene_chat.begin_job(self.scene_b), 0)
+        scene_chat.release_job(first)
+        second = scene_chat.begin_job(self.scene_a)
+        scene_chat.store_job(first, error="", text="старое", image="", tools=[], entries=[])
+        self.assertFalse(scene_chat._JOB["done"])
+        self.assertNotEqual(scene_chat._JOB.get("text"), "старое")
+        scene_chat.release_job(second)
+
+    def test_stop_marks_the_job_scene_and_a_network_error_clears_busy(self) -> None:
+        job_id = scene_chat.begin_job(self.scene_a)
+        self.scene_a.dwgreader_chat_busy = True
+        self.bpy.context.scene = self.scene_b
+        stop = scene_chat.DWGREADER_OT_chat_stop()
+        stop.report = lambda _level, _message: None
+        stop.execute(self.bpy.context)
+        self.assertTrue(scene_chat._CANCEL.is_set())
+        self.assertEqual(self.scene_a.dwgreader_status, "Останавливаю ответ…")
+        scene_chat.store_job(job_id, error="Нет соединения", text="", image="", tools=[], entries=[])
+        self.assertIsNone(scene_chat._finish_timer())
+        self.assertIn("Нет соединения", self.scene_a.dwgreader_chat_log)
+        self.assertFalse(self.scene_a.dwgreader_chat_busy)
+        self.assertEqual(self.scene_b.dwgreader_chat_log, "[]")
+
+
+class ChangeCardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.changes = sys.modules["dwgreader_underlay.scene_changes"]
+        self.changes.clear_checkpoints()
+
+    def _snap(self, **fields) -> dict:
+        item = {
+            "name": "Куб",
+            "type": "MESH",
+            "collection": "Сцена",
+            "loc": (0.0, 0.0, 0.0),
+            "rot": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "materials": (("Старый", (1.0, 1.0, 1.0, 1.0)),),
+            "modifiers": (),
+            "mesh": {"verts": 3, "hash": 1, "coords": ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))},
+        }
+        item.update(fields)
+        return {"objects": {7: item}, "camera": ""}
+
+    def test_transform_mesh_material_and_modifier_are_visible(self) -> None:
+        before = self._snap()
+        self.assertFalse(self.changes.is_empty(self.changes.diff_snapshots(before, self._snap(loc=(1.0, 0.0, 0.0)))))
+        self.assertFalse(self.changes.is_empty(self.changes.diff_snapshots(before, self._snap(rot=(0.0, 0.0, 1.2)))))
+        self.assertFalse(self.changes.is_empty(self.changes.diff_snapshots(before, self._snap(scale=(2.0, 1.0, 1.0)))))
+        moved = self._snap(name="Стол", loc=(1.0, 0.0, 0.0))
+        both = self.changes.diff_snapshots(before, moved)
+        self.assertEqual(len(both["renamed"]), 1)
+        self.assertEqual(len(both["moved"]), 1)
+        mesh = self._snap()
+        mesh["objects"][7]["mesh"] = {"verts": 3, "hash": 2, "coords": ((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0))}
+        self.assertTrue(self.changes.diff_snapshots(before, mesh)["moved"])
+        large_before = self._snap()
+        large_before["objects"][7]["mesh"] = {"verts": 2001, "hash": 1, "coords": None}
+        large_after = self._snap()
+        large_after["objects"][7]["mesh"] = {"verts": 2001, "hash": 9, "coords": None}
+        limited = self.changes.diff_snapshots(large_before, large_after)
+        self.assertTrue(limited["limited"])
+        self.assertIn("без отката", self.changes.headline(limited))
+        colored = self._snap(materials=(("Новый", (0.0, 1.0, 0.0, 1.0)),))
+        self.assertTrue(self.changes.diff_snapshots(before, colored)["moved"])
+        modified = self._snap(modifiers=(("Bevel", "BEVEL", True, True),))
+        self.assertTrue(self.changes.diff_snapshots(before, modified)["moved"])
+
+    def test_manual_conflict_is_not_reported_as_success(self) -> None:
+        self.changes._CHECKPOINTS["keep"] = {
+            "before": self._snap(),
+            "token": "keep",
+            "scene": None,
+            "conflict": True,
+        }
+        result = self.changes.revert("keep")
+        self.assertEqual(result.status, "partial")
+        self.assertFalse(result)
+        self.assertTrue(self.changes.has_checkpoint("keep"))
+        missing = self.changes.revert("gone")
+        self.assertEqual(missing.status, "missing")
+        self.assertFalse(missing)
 
 
 if __name__ == "__main__":

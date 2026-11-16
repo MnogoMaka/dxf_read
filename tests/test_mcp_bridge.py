@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender_addon" / "dwgreader_underlay"))
 
-from mcp_bridge import BridgeError, port_open, send_command
+from mcp_bridge import BridgeError, _read_json, port_open, send_command
 
 
 def _serve(reply: dict) -> tuple[socket.socket, int, threading.Thread]:
@@ -104,6 +104,55 @@ class BridgeTests(unittest.TestCase):
 
     def test_closed_port_is_not_open(self) -> None:
         self.assertFalse(port_open("127.0.0.1", 1, timeout=0.2))
+
+
+class _Chunks:
+    def __init__(self, parts: list[bytes], *, timeout_after: int | None = None) -> None:
+        self.parts = list(parts)
+        self.timeout_after = timeout_after
+        self.calls = 0
+
+    def settimeout(self, _timeout: float) -> None:
+        return None
+
+    def recv(self, _size: int) -> bytes:
+        self.calls += 1
+        if self.timeout_after is not None and self.calls > self.timeout_after and not self.parts:
+            raise socket.timeout()
+        if not self.parts:
+            return b""
+        return self.parts.pop(0)
+
+
+class PacketTests(unittest.TestCase):
+    def test_split_utf8_packets_decode_to_the_same_object(self) -> None:
+        payload = {"name": "Газон", "mark": "😀", "n": 3}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        whole = _read_json(_Chunks([raw]), 1.0)
+        by_byte = _read_json(_Chunks([raw[index:index + 1] for index in range(len(raw))]), 1.0)
+        split_letter = raw.index("Газон".encode("utf-8")) + 1
+        split = _read_json(_Chunks([raw[:split_letter], raw[split_letter:]]), 1.0)
+        emoji = raw.index("😀".encode("utf-8")) + 2
+        split_emoji = _read_json(_Chunks([raw[:emoji], raw[emoji:]]), 1.0)
+        split_json = _read_json(_Chunks([raw[:6], raw[6:]]), 1.0)
+        self.assertEqual(whole, by_byte)
+        self.assertEqual(whole, split)
+        self.assertEqual(whole, split_emoji)
+        self.assertEqual(whole, split_json)
+
+    def _error(self, sock: _Chunks) -> str:
+        with self.assertRaises(BridgeError) as caught:
+            _read_json(sock, 1.0)
+        return str(caught.exception)
+
+    def test_truncated_and_invalid_bytes_are_errors(self) -> None:
+        self.assertIn("оборвался", self._error(_Chunks([b'{"name": "'])))
+        self.assertIn("неполном символе", self._error(_Chunks([b'{"name": "\xd0'])))
+        self.assertIn("неверный UTF-8", self._error(_Chunks([b"\xff\xfe"])))
+        self.assertIn("закрыто", self._error(_Chunks([])))
+        self.assertIn("не ответил", self._error(_Chunks([], timeout_after=0)))
+        self.assertIn("оборвался", self._error(_Chunks([b'{"a":'], timeout_after=1)))
+        self.assertIn("не объект", self._error(_Chunks([b"[1, 2]"])))
 
 
 if __name__ == "__main__":

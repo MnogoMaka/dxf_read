@@ -102,6 +102,22 @@ class CollectionBlock(Block):
         return found
 
 
+class Scene:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.collection = CollectionBlock(None, name)
+        self._props: dict = {}
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+    def __getitem__(self, key):
+        return self._props[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._props[key] = value
+
+
 class Library:
     def __init__(self, kind: str, factory) -> None:
         self.kind = kind
@@ -201,6 +217,7 @@ def _reset_data() -> None:
     bpy.data.collections = Library("collection", CollectionBlock)
     bpy.data.materials = Library("material", Block)
     bpy.data.scenes = []
+    bpy.context.scene = None
     bpy.context.view_layer = types.SimpleNamespace(update=lambda: None)
 
 
@@ -268,7 +285,13 @@ class ReplaceTests(unittest.TestCase):
         build_scene.build = self._build
         self.directory.cleanup()
 
-    def _seed(self):
+    def _scene(self, name: str = "Scene") -> Scene:
+        scene = Scene(name)
+        bpy.data.scenes.append(scene)
+        bpy.context.scene = scene
+        return scene
+
+    def _seed(self, scene: Scene | None = None):
         root = bpy.data.collections.new("SITE_UNDERLAY")
         root["dxf_source"] = "old-drawing"
         root.marker = "old"
@@ -294,6 +317,8 @@ class ReplaceTests(unittest.TestCase):
             nodes=[types.SimpleNamespace(type="BSDF_PRINCIPLED", inputs={"Base Color": base, "Roughness": rough})],
         )
         self.base = base
+        if scene is not None:
+            scene.collection.children.link(root)
         return root, child, obj, mesh, stray, material
 
     def _assert_no_parked_names(self) -> None:
@@ -303,7 +328,8 @@ class ReplaceTests(unittest.TestCase):
                 self.assertFalse(str(block.name).startswith("~p~"))
 
     def test_invalid_json_does_not_touch_the_current_underlay(self) -> None:
-        root, _child, obj, _mesh, stray, _material = self._seed()
+        scene = self._scene()
+        root, _child, obj, _mesh, stray, _material = self._seed(scene)
         self.json_path.write_text("{", encoding="utf-8")
         called = []
 
@@ -313,7 +339,7 @@ class ReplaceTests(unittest.TestCase):
 
         build_scene.build = boom
         with self.assertRaises(json.JSONDecodeError):
-            build_scene.commit_underlay(self.json_path)
+            build_scene.commit_underlay(self.json_path, scene=scene)
         self.assertEqual(called, [])
         self.assertEqual(root.name, "SITE_UNDERLAY")
         self.assertEqual(obj.name, "Road")
@@ -321,7 +347,8 @@ class ReplaceTests(unittest.TestCase):
         self._assert_no_parked_names()
 
     def test_failed_replace_restores_the_previous_underlay(self) -> None:
-        root, child, obj, mesh, stray, material = self._seed()
+        scene = self._scene()
+        root, child, obj, mesh, stray, material = self._seed(scene)
         seen = {}
 
         def fail_build(*_args, **kwargs):
@@ -341,7 +368,7 @@ class ReplaceTests(unittest.TestCase):
 
         build_scene.build = fail_build
         with self.assertRaisesRegex(RuntimeError, "mesh failed"):
-            build_scene.commit_underlay(self.json_path, scene=types.SimpleNamespace(collection=Links()))
+            build_scene.commit_underlay(self.json_path, scene=scene)
 
         self.assertFalse(seen["clear_existing"])
         self.assertEqual(seen["root_name"], "SITE_UNDERLAY")
@@ -372,7 +399,8 @@ class ReplaceTests(unittest.TestCase):
         self.assertEqual(list(bpy.data.objects), [])
 
     def test_successful_replace_drops_the_previous_underlay(self) -> None:
-        _root, child, obj, mesh, stray, _material = self._seed()
+        scene = self._scene()
+        _root, child, obj, mesh, stray, _material = self._seed(scene)
 
         def ok_build(*_args, **kwargs):
             self.assertFalse(kwargs["clear_existing"])
@@ -387,18 +415,135 @@ class ReplaceTests(unittest.TestCase):
             return 4
 
         build_scene.build = ok_build
-        count = build_scene.commit_underlay(self.json_path)
+        count = build_scene.commit_underlay(self.json_path, scene=scene)
         self.assertEqual(count, 4)
-        self.assertEqual([block.name for block in bpy.data.collections], ["SITE_UNDERLAY"])
+        imported = [block.name for block in bpy.data.collections if block.marker != ""]
+        self.assertEqual(imported, ["SITE_UNDERLAY"])
         current = bpy.data.collections.get("SITE_UNDERLAY")
         self.assertEqual(current.marker, "new")
         self.assertNotIn(build_scene._BUILD_ROOT_KEY, current.keys())
+        self.assertEqual(current.get(build_scene._OWNER_KEY), scene[build_scene._OWNER_KEY])
         self.assertIs(bpy.data.objects.get("Road").marker, "new")
         self.assertNotIn(obj, list(bpy.data.objects))
-        self.assertNotIn(stray, list(bpy.data.objects))
+        self.assertIn(stray, list(bpy.data.objects))
+        self.assertEqual(stray.marker, "stray")
         self.assertNotIn(mesh, list(bpy.data.meshes))
         self.assertNotIn(child, list(bpy.data.collections))
         self._assert_no_parked_names()
+
+    def test_import_in_one_scene_keeps_the_other(self) -> None:
+        scene_a = self._scene("A")
+        scene_b = self._scene("B")
+        root_a, _child, obj_a, _mesh, stray, material = self._seed(scene_a)
+        root_b = bpy.data.collections.new("SITE_UNDERLAY")
+        root_b["dxf_source"] = "drawing-b"
+        root_b.marker = "b"
+        mesh_b = bpy.data.meshes.new("HATCH_B")
+        mesh_b.marker = "b-mesh"
+        obj_b = bpy.data.objects.new("RoadB")
+        obj_b["dxf_layer"] = "Road"
+        obj_b.marker = "b"
+        obj_b.data = mesh_b
+        root_b.objects.link(obj_b)
+        scene_b.collection.children.link(root_b)
+        material_b = bpy.data.materials.new("MAT_b")
+        material_b.diffuse_color = (0.2, 0.4, 0.6, 1.0)
+        mesh_b.materials = [material_b]
+
+        def ok_build(*_args, **_kwargs):
+            fresh = bpy.data.collections.new("SITE_UNDERLAY")
+            fresh[build_scene._BUILD_ROOT_KEY] = "SITE_UNDERLAY"
+            fresh.marker = "new-a"
+            return 1
+
+        build_scene.build = ok_build
+        build_scene.commit_underlay(self.json_path, scene=scene_a)
+        self.assertNotIn(root_a, list(bpy.data.collections))
+        self.assertNotIn(obj_a, list(bpy.data.objects))
+        self.assertIn(stray, list(bpy.data.objects))
+        self.assertIn(root_b, list(scene_b.collection.children))
+        self.assertNotIn(root_b, list(scene_a.collection.children))
+        self.assertEqual(obj_b.marker, "b")
+        self.assertEqual(mesh_b.marker, "b-mesh")
+        self.assertEqual(material_b.diffuse_color, (0.2, 0.4, 0.6, 1.0))
+        self.assertIn(root_b, list(bpy.data.collections))
+
+    def test_clearing_a_shared_collection_keeps_the_other_scene(self) -> None:
+        scene_a = self._scene("A")
+        scene_b = self._scene("B")
+        root = bpy.data.collections.new("SITE_UNDERLAY")
+        root["dxf_source"] = "shared"
+        root.marker = "shared"
+        obj = bpy.data.objects.new("SharedRoad")
+        obj["dxf_layer"] = "Road"
+        obj.marker = "shared"
+        mesh = bpy.data.meshes.new("HATCH_SHARED")
+        obj.data = mesh
+        root.objects.link(obj)
+        scene_a.collection.children.link(root)
+        scene_b.collection.children.link(root)
+        notes = bpy.data.collections.new("Notes")
+        note = bpy.data.objects.new("Note")
+        note["dxf_layer"] = "custom"
+        note.marker = "user"
+        notes.objects.link(note)
+        scene_a.collection.children.link(notes)
+
+        build_scene.remove_root("SITE_UNDERLAY", scene_a)
+        self.assertNotIn(root, list(scene_a.collection.children))
+        self.assertIn(root, list(scene_b.collection.children))
+        self.assertIn(obj, list(root.objects))
+        self.assertIn(obj, list(bpy.data.objects))
+        self.assertEqual(mesh.name, "HATCH_SHARED")
+        self.assertIn(note, list(bpy.data.objects))
+        self.assertIn(notes, list(scene_a.collection.children))
+
+    def test_failed_replace_restores_parked_placement(self) -> None:
+        scene = self._scene()
+        self._seed(scene)
+        placement = bpy.data.collections.new("SITE_PLACEMENT")
+        placement.marker = "placed"
+        tree = bpy.data.objects.new("Tree")
+        tree.marker = "tree"
+        placement.objects.link(tree)
+        scene.collection.children.link(placement)
+        parked: list = []
+        build_scene.park_named_roots(scene, "SITE_PLACEMENT", parked)
+        self.assertFalse(any(child.name == "SITE_PLACEMENT" for child in scene.collection.children))
+
+        def fail_build(*_args, **_kwargs):
+            raise RuntimeError("mesh failed")
+
+        build_scene.build = fail_build
+        with self.assertRaisesRegex(RuntimeError, "mesh failed"):
+            build_scene.commit_underlay(self.json_path, scene=scene)
+        build_scene.restore_parked(parked, scene)
+        restored = next(child for child in scene.collection.children if child.marker == "placed")
+        self.assertEqual(restored.name, "SITE_PLACEMENT")
+        self.assertEqual(tree.name, "Tree")
+        self.assertIn(tree, list(restored.objects))
+
+    def test_material_edit_does_not_touch_another_scene(self) -> None:
+        scene_a = self._scene("A")
+        scene_b = self._scene("B")
+        material = bpy.data.materials.new("MAT_green")
+        material.diffuse_color = (0.1, 0.2, 0.3, 1.0)
+        material.use_nodes = True
+        base = types.SimpleNamespace(default_value=(0.1, 0.2, 0.3, 1.0))
+        material.node_tree = types.SimpleNamespace(
+            nodes=[types.SimpleNamespace(type="BSDF_PRINCIPLED", inputs={"Base Color": base})],
+        )
+        mesh = bpy.data.meshes.new("Lawn")
+        mesh.materials = [material]
+        obj = bpy.data.objects.new("Lawn")
+        obj.data = mesh
+        keep = bpy.data.collections.new("Keep")
+        keep.objects.link(obj)
+        scene_b.collection.children.link(keep)
+        edited = build_scene.ensure_material("green", [0.9, 0.1, 0.1], scene=scene_a)
+        self.assertIsNot(edited, material)
+        self.assertEqual(tuple(material.diffuse_color), (0.1, 0.2, 0.3, 1.0))
+        self.assertEqual(base.default_value, (0.1, 0.2, 0.3, 1.0))
 
 
 if __name__ == "__main__":

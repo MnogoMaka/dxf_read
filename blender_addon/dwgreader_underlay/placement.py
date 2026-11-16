@@ -53,6 +53,13 @@ from .placement_math import (
 ROOT_NAME = "SITE_PLACEMENT"
 UNDERLAY_NAME = "SITE_UNDERLAY"
 LIBRARY_NAME = "SITE_LIBRARY"
+
+
+def _scene_collection(name: str, scene=None):
+    """Коллекция текущей операции. Одинаковое глобальное имя другой сцены не подходит."""
+    from .build_scene import owned_collection
+
+    return owned_collection(name, scene)
 PLANT_GROUP = "DWGREADER_Plantings"
 GROUP_VERSION = 3
 MIN_ZONE_AREA_M2 = 1.0
@@ -189,19 +196,35 @@ def _detach_library(collection) -> None:
 
 
 def _collection(name: str, parent: bpy.types.Collection | None) -> bpy.types.Collection:
-    collection = bpy.data.collections.get(name)
-    if collection is None:
-        collection = bpy.data.collections.new(name)
+    from .build_scene import _OWNER_KEY, _scene_token, resolve_scene
+
     if name == LIBRARY_NAME or str(name).startswith(f"{LIBRARY_NAME}."):
+        collection = bpy.data.collections.get(name)
+        if collection is None:
+            collection = bpy.data.collections.new(name)
         _detach_library(collection)
         if parent is not None and collection.name not in {child.name for child in parent.children}:
             parent.children.link(collection)
         return collection
-    if parent is None:
-        if collection.name not in bpy.context.scene.collection.children:
-            bpy.context.scene.collection.children.link(collection)
-    elif collection.name not in {child.name for child in parent.children}:
+    if parent is not None:
+        for child in parent.children:
+            if child.name == name:
+                return child
+        collection = bpy.data.collections.new(name)
         parent.children.link(collection)
+        return collection
+    scene = resolve_scene()
+    existing = _scene_collection(name, scene)
+    if existing is not None:
+        return existing
+    collection = bpy.data.collections.new(name)
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is not None:
+        try:
+            collection[_OWNER_KEY] = _scene_token(scene)
+        except Exception:
+            pass
+        master.children.link(collection)
     return collection
 
 
@@ -210,26 +233,29 @@ def _placement_collection(kind: str) -> bpy.types.Collection:
     return _collection({"plantings": "Plantings", "benches": "Benches", "playgrounds": "Playgrounds"}[kind], root)
 
 
-def clear_placement() -> None:
-    """Удаляет деревья, лавки и модели площадок прошлой расстановки. Библиотеку не трогает."""
-    from .build_scene import _remove_collection, unlink_tree
+def clear_placement(scene=None) -> None:
+    """Удаляет расстановку только целевой сцены. Библиотеку и другие сцены не трогает."""
+    from .build_scene import release_tree, resolve_scene
 
-    for collection in list(bpy.data.collections):
+    scene = resolve_scene(scene)
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return
+    for child in list(master.children):
         try:
-            name = collection.name
+            name = child.name
         except ReferenceError:
             continue
         if name != ROOT_NAME and not name.startswith(f"{ROOT_NAME}."):
             continue
         try:
-            unlink_tree(collection)
-            _remove_collection(collection)
+            release_tree(child, scene)
         except ReferenceError:
             continue
 
 
 def _under_collection(obj: bpy.types.Object, root_name: str) -> bool:
-    root = bpy.data.collections.get(root_name)
+    root = _scene_collection(root_name)
     if root is None or obj is None:
         return False
 
@@ -852,7 +878,7 @@ def _model_scale(context, prop: str) -> float:
 
 
 def _scale_placed(kind: str, scale: float) -> None:
-    root = bpy.data.collections.get(ROOT_NAME)
+    root = _scene_collection(ROOT_NAME)
     if root is None:
         return
     areas = []
@@ -911,7 +937,7 @@ def _object_rings(obj) -> list[list[tuple[float, float]]]:
 
 
 def _category_rings(category: str) -> list[list[tuple[float, float]]]:
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    root = _scene_collection(UNDERLAY_NAME)
     if root is None:
         return []
     rings: list[list[tuple[float, float]]] = []
@@ -929,7 +955,7 @@ def _category_rings(category: str) -> list[list[tuple[float, float]]]:
 
 def _underlay_ring_groups() -> list[list[list[tuple[float, float]]]]:
     """Кольца каждого объекта подложки, без фильтра категории."""
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    root = _scene_collection(UNDERLAY_NAME)
     if root is None:
         return []
     groups: list[list[list[tuple[float, float]]]] = []
@@ -1018,7 +1044,7 @@ def _existing_footprints(context, skip_keys: set[str]) -> OccupiedFootprints:
     view_layer = getattr(context, "view_layer", None)
     if view_layer is not None and hasattr(view_layer, "update"):
         view_layer.update()
-    root = bpy.data.collections.get(ROOT_NAME)
+    root = _scene_collection(ROOT_NAME)
     if root is None:
         return occupied
     for obj in list(root.all_objects):
@@ -1328,7 +1354,7 @@ def _plant_objects(context, objects) -> tuple[int, int, bool]:
 
 def _replant_lawns(context) -> str:
     """Заново ставит деревья и кусты на каждый газон подложки."""
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    root = _scene_collection(UNDERLAY_NAME)
     if root is None:
         raise PlacementError("Подложки в сцене нет")
     lawns = [
@@ -1361,7 +1387,7 @@ def draw_plant_controls(layout, context, *, all_lawns: bool) -> None:
 
 
 def playground_layer_names() -> list[str]:
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    root = _scene_collection(UNDERLAY_NAME)
     if root is None:
         return []
     names: list[str] = []
@@ -1545,7 +1571,7 @@ def _obstacle_meshes(exclude=None) -> list:
     skip = exclude if isinstance(exclude, (set, list, tuple)) else {exclude}
     found = []
     for root_name in (UNDERLAY_NAME, ROOT_NAME):
-        root = bpy.data.collections.get(root_name)
+        root = _scene_collection(root_name)
         if root is None:
             continue
         for obj in root.all_objects:
@@ -1558,7 +1584,7 @@ def _fence_blocked(meshes, exclude=None) -> tuple[list[tuple[float, float, float
     """Заборы, здания и уже стоящие МАФ. Деревья, кусты и сам полигон площадки не мешают."""
     vertices: list[tuple[float, float, float]] = []
     faces: list[tuple[int, ...]] = []
-    placed_root = bpy.data.collections.get(ROOT_NAME)
+    placed_root = _scene_collection(ROOT_NAME)
     placed_names = {obj.name for obj in placed_root.all_objects} if placed_root is not None else set()
     skip = exclude if isinstance(exclude, (set, list, tuple)) else {exclude}
     for obj in meshes:
@@ -1885,7 +1911,7 @@ def _fill_islands(
 
 
 def _all_playground_meshes() -> list:
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    root = _scene_collection(UNDERLAY_NAME)
     if root is None:
         return []
     return [
@@ -2022,15 +2048,27 @@ def _place_playground_on(
     return note
 
 
-def furnish_underlay(context) -> str:
-    """Деревья на газонах, модели на площадках и дома на полигонах зданий."""
+def furnish_underlay(context) -> tuple[str, bool]:
+    """Деревья, площадки и дома. Второй флаг — удалось ли завершить запрошенную расстановку.
+
+    Пустой чертёж без подходящих полигонов — успешный пустой результат.
+    Ошибка постановки не считается успехом: вызывающий сохраняет прежнюю сцену.
+    """
     scene = getattr(context, "scene", None)
     if scene is None:
-        return ""
+        return "", True
+    from .build_scene import bind_scene
+
+    with bind_scene(scene):
+        return _furnish_underlay_bound(context, scene)
+
+
+def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
     trees_on = bool(getattr(scene, "dwgreader_auto_trees", False))
     maf_on = bool(getattr(scene, "dwgreader_auto_maf", False))
     notes: list[str] = []
-    root = bpy.data.collections.get(UNDERLAY_NAME)
+    ok = True
+    root = _scene_collection(UNDERLAY_NAME, scene)
     meshes = []
     if root is not None:
         meshes = [
@@ -2044,6 +2082,7 @@ def furnish_underlay(context) -> str:
             notes.append(f"деревья {plants} на газонах {used}")
         except Exception as exc:
             notes.append(f"посадки не встали: {exc}")
+            ok = False
     if maf_on:
         try:
             zones = [obj for obj in meshes if _playground_mesh(obj)]
@@ -2069,25 +2108,31 @@ def furnish_underlay(context) -> str:
                     hero_missing = hero_missing or missing
                 if failed and placed == 0:
                     notes.append(failed)
+                    ok = False
                 else:
                     note = f"площадки {placed}"
                     if hero_missing:
                         note += ", крупный объект не влез"
                     if failed:
                         note += f", {failed}"
+                        ok = False
                     notes.append(note)
         except Exception as exc:
             notes.append(f"площадки не встали: {exc}")
+            ok = False
     try:
         from . import building_export
         buildings = building_export.place_auto_buildings(context)
     except Exception as exc:
         buildings = f"здания не встали: {exc}"
+        ok = False
     if buildings:
         notes.append(buildings)
+        if "не встали" in buildings:
+            ok = False
     if not notes:
-        return ""
-    return "Расставлено: " + ", ".join(notes)
+        return "", ok
+    return "Расставлено: " + ", ".join(notes), ok
 
 
 def _auto_playground_groups(zones, scene) -> list[tuple[str, list]]:
@@ -2626,7 +2671,7 @@ def _last_bench_row():
     named = bpy.data.objects.get(_LAST_BENCH_NAME) if _LAST_BENCH_NAME else None
     if _bench_row_of(named) is named and named is not None:
         return named
-    root = bpy.data.collections.get(ROOT_NAME)
+    root = _scene_collection(ROOT_NAME)
     if root is None:
         return None
     for obj in root.all_objects:
@@ -2646,7 +2691,7 @@ def _roundness_targets(context) -> list:
 def _mark_last_bench(parent) -> None:
     global _LAST_BENCH_NAME
     _LAST_BENCH_NAME = parent.name
-    root = bpy.data.collections.get(ROOT_NAME)
+    root = _scene_collection(ROOT_NAME)
     if root is None:
         parent["bench_last"] = 1
         return
