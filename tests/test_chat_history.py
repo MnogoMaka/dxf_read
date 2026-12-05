@@ -109,7 +109,6 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(saved[0]["title"], "Первый заголовок")
         self.assertEqual(saved[0]["items"][0]["role"], "user")
 
-    @unittest.skip("этап 6")
     def test_replay_collision_uses_seq(self) -> None:
         scene_chat._REPLAY.put("одинаково", ["c1"], [{"type": "reasoning", "encrypted_content": "A"}], seq="1")
         scene_chat._REPLAY.put("одинаково", ["c1"], [{"type": "reasoning", "encrypted_content": "B"}], seq="2")
@@ -118,13 +117,20 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(first[0]["encrypted_content"], "A")
         self.assertEqual(second[0]["encrypted_content"], "B")
 
-    @unittest.skip("этап 6")
     def test_replay_lru_cap(self) -> None:
         for index in range(51):
             scene_chat._REPLAY.put(f"text-{index}", [], [{"type": "message", "n": index}], seq=str(index))
         self.assertLessEqual(len(scene_chat._REPLAY._items), 50)
         self.assertIsNone(scene_chat._REPLAY.get("text-0", [], seq="0"))
         self.assertIsNotNone(scene_chat._REPLAY.get("text-50", [], seq="50"))
+
+    def test_replay_byte_cap_drops_the_oldest(self) -> None:
+        scene_chat._REPLAY.clear()
+        with patch.object(scene_chat, "_REPLAY_BYTES", 1000):
+            scene_chat._REPLAY.put("старое", [], ["x" * 800], seq="old")
+            scene_chat._REPLAY.put("новое", [], ["y" * 800], seq="new")
+        self.assertIsNone(scene_chat._REPLAY.get("старое", [], seq="old"))
+        self.assertEqual(scene_chat._REPLAY.get("новое", [], seq="new")[0], "y" * 800)
 
     @unittest.skip("этап 6")
     def test_missing_photo_is_reported(self) -> None:

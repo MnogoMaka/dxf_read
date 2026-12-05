@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+from collections import OrderedDict
 import re
 import socket
 import ssl
@@ -566,28 +567,84 @@ def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -
     return completed
 
 
+_REPLAY_LIMIT = 50
+_REPLAY_BYTES = 16 * 1024 * 1024
+
+
 class _Replay:
-    """Исходный output ответа. Следующее сообщение пользователя получает его, а не сжатый текст."""
+    """Исходный output ответа. Следующее сообщение пользователя получает его, а не сжатый текст.
+
+    Ключ — seq хода. Старый журнал без seq ищется по тексту и call_ids.
+    """
 
     def __init__(self) -> None:
-        self._items: dict[str, list] = {}
+        self._items: OrderedDict[str, list] = OrderedDict()
+        self._sizes: dict[str, int] = {}
+        self._fallback: dict[str, str] = {}
+        self._bytes = 0
         self._lock = threading.Lock()
 
     @staticmethod
     def key(text: str, call_ids: list[str]) -> str:
         return json.dumps([text or "", list(call_ids)], ensure_ascii=False)
 
-    def put(self, text: str, call_ids: list[str], items: list) -> None:
-        with self._lock:
-            self._items[self.key(text, call_ids)] = items
+    @staticmethod
+    def _primary(text: str, call_ids: list[str], seq: str) -> str:
+        if seq:
+            return "seq:" + seq
+        return _Replay.key(text, call_ids)
 
-    def get(self, text: str, call_ids: list[str]) -> list | None:
+    def _forget(self, primary: str) -> None:
+        if primary not in self._items:
+            return
+        self._bytes -= int(self._sizes.pop(primary, 0))
+        self._items.pop(primary, None)
+        stale = [key for key, target in self._fallback.items() if target == primary]
+        for key in stale:
+            self._fallback.pop(key, None)
+
+    def _evict(self) -> None:
+        while self._items and (len(self._items) > _REPLAY_LIMIT or self._bytes > _REPLAY_BYTES):
+            self._forget(next(iter(self._items)))
+
+    def put(self, text: str, call_ids: list[str], items: list, seq: str = "") -> None:
+        seq = str(seq or "")
+        primary = self._primary(text, call_ids, seq)
+        payload = list(items)
+        try:
+            size = len(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            size = 0
         with self._lock:
-            return self._items.get(self.key(text, call_ids))
+            self._forget(primary)
+            self._items[primary] = payload
+            self._sizes[primary] = size
+            self._bytes += size
+            self._items.move_to_end(primary)
+            self._fallback[self.key(text, call_ids)] = primary
+            self._evict()
+
+    def get(self, text: str, call_ids: list[str], seq: str = "") -> list | None:
+        with self._lock:
+            seq = str(seq or "")
+            if seq:
+                primary = self._primary(text, call_ids, seq)
+                found = self._items.get(primary)
+                if found is not None:
+                    self._items.move_to_end(primary)
+                return found
+            primary = self._fallback.get(self.key(text, call_ids), self.key(text, call_ids))
+            found = self._items.get(primary)
+            if found is not None:
+                self._items.move_to_end(primary)
+            return found
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._sizes.clear()
+            self._fallback.clear()
+            self._bytes = 0
 
 
 _REPLAY = _Replay()
@@ -1175,6 +1232,7 @@ def _stop_failed_tools(failures: int, same: dict, kind: str, recorded: list) -> 
             "role": "assistant",
             "text": "Инструмент несколько раз завершился ошибкой. Ход остановлен.",
             "call_ids": [],
+            "seq": _reply_seq(),
         })
         raise ChatError("Инструмент несколько раз завершился ошибкой. Ход остановлен.")
 
@@ -1681,6 +1739,10 @@ def _log_orphan_tool() -> None:
     print("Журнал начался со строки инструмента без ответа ассистента")
 
 
+def _reply_seq() -> str:
+    return uuid.uuid4().hex
+
+
 def _append_tool_exchange(converted: list, tools: list, *, calls: bool = True) -> None:
     if calls:
         for tool in tools:
@@ -1740,7 +1802,7 @@ def _history_items(items: list) -> list:
             follower += 1
         text = str(item.get("text") or "")
         call_ids = [str(value) for value in item.get("call_ids") or []]
-        cached = None if _feature_off("replay") else _REPLAY.get(text, call_ids)
+        cached = None if _feature_off("replay") else _REPLAY.get(text, call_ids, str(item.get("seq") or ""))
         if cached:
             for part in cached:
                 replayed = _replay_item(part) if isinstance(part, dict) else None
@@ -2099,10 +2161,11 @@ def _complete_turn_api(
                     "text": text or "Поток оборвался до вызова инструмента.",
                     "call_ids": [],
                     "truncated": True,
+                    "seq": _reply_seq(),
                 })
                 raise ChatError("Ответ оборвался. Команды не выполнены.", "truncated")
             if not calls:
-                entry = {"role": "assistant", "text": text, "call_ids": []}
+                entry = {"role": "assistant", "text": text, "call_ids": [], "seq": _reply_seq()}
                 if image:
                     entry["image"] = image
                 if cut:
@@ -2112,7 +2175,9 @@ def _complete_turn_api(
             packed = _assistant_for_tools(message, calls)
             messages.append(packed)
             call_ids = [str(call.get("id") or "") for call in packed["tool_calls"]]
-            recorded.append({"role": "assistant", "text": text, "call_ids": call_ids})
+            recorded.append({
+                "role": "assistant", "text": text, "call_ids": call_ids, "seq": _reply_seq(),
+            })
             for call in packed["tool_calls"]:
                 name = _tool_name(str(call["function"]["name"]))
                 _remember_step(name)
@@ -2158,7 +2223,12 @@ def _complete_turn_api(
                 if shot:
                     tool_entry["image"] = shot
                 recorded.append(tool_entry)
-        recorded.append({"role": "assistant", "text": text or "Остановлено после нескольких шагов.", "call_ids": []})
+        recorded.append({
+            "role": "assistant",
+            "text": text or "Остановлено после нескольких шагов.",
+            "call_ids": [],
+            "seq": _reply_seq(),
+        })
         return text or "Остановлено после нескольких шагов.", image
     finally:
         _turn_job = int(getattr(_TLS, "job_id", 0) or 0)
@@ -2230,11 +2300,13 @@ def complete_turn(
                     "text": text or "Поток оборвался до вызова инструмента.",
                     "call_ids": [],
                     "truncated": True,
+                    "seq": _reply_seq(),
                 })
                 raise ChatError("Ответ оборвался. Команды не выполнены.", "truncated")
             call_ids = [str(call.get("call_id") or "") for call in calls]
-            _REPLAY.put(text, call_ids, _snapshot(output))
-            entry = {"role": "assistant", "text": text, "call_ids": call_ids}
+            seq = _reply_seq()
+            _REPLAY.put(text, call_ids, _snapshot(output), seq)
+            entry = {"role": "assistant", "text": text, "call_ids": call_ids, "seq": seq}
             if summary:
                 entry["summary"] = summary
             if status in {"incomplete", "truncated", "failed"}:
@@ -2290,7 +2362,12 @@ def complete_turn(
                 if shot:
                     tool_entry["image"] = shot
                 recorded.append(tool_entry)
-        recorded.append({"role": "assistant", "text": text or "Остановлено после нескольких шагов.", "call_ids": []})
+        recorded.append({
+            "role": "assistant",
+            "text": text or "Остановлено после нескольких шагов.",
+            "call_ids": [],
+            "seq": _reply_seq(),
+        })
         return text or "Остановлено после нескольких шагов.", image
     finally:
         _turn_job = int(getattr(_TLS, "job_id", 0) or 0)
