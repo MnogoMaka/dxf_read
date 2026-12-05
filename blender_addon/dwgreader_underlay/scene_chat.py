@@ -64,7 +64,10 @@ _OBSERVED = {
     "resync": False,
     "sync_seq": 0,
     "partial": "",
+    "at": 0.0,
+    "draw": "",
 }
+OBSERVE_SECONDS = 1.0
 DEEP_OBJECTS = 500
 DEEP_VERTS = 20_000
 _PARTIAL_WATCH = "часть данных без отката"
@@ -1356,6 +1359,8 @@ def begin_job(scene) -> int:
     _OBSERVED["stamp"] = None
     _OBSERVED["deep"] = {}
     _OBSERVED["partial"] = ""
+    _OBSERVED["at"] = 0.0
+    _OBSERVED["draw"] = ""
     return int(_JOB["id"])
 
 
@@ -1393,6 +1398,10 @@ def _observe_scene() -> None:
     _OBSERVED["scene_key"] = scene_key(scene) if scene is not None else ""
     if scene is None or _TOOL_ACTIVE or not _JOB.get("active"):
         return
+    now = time.monotonic()
+    if now - float(_OBSERVED.get("at") or 0.0) < OBSERVE_SECONDS:
+        return
+    _OBSERVED["at"] = now
     current = _scene_map(scene)
     if _OBSERVED.get("resync"):
         _OBSERVED["stamp"] = current
@@ -2910,6 +2919,19 @@ def _restore_work_view() -> None:
                     space.show_gizmo = True
 
 
+def _redraw_if_changed() -> None:
+    signature = "\n".join((
+        str(_LIVE.get("text") or ""),
+        str(_LIVE.get("tool") or ""),
+        str(_LIVE.get("summary") or ""),
+        str(_JOB.get("error") or ""),
+    ))
+    if signature == str(_OBSERVED.get("draw") or ""):
+        return
+    _OBSERVED["draw"] = signature
+    _redraw_view()
+
+
 def _redraw_view() -> None:
     try:
         for window in bpy.context.window_manager.windows:
@@ -2956,8 +2978,8 @@ def _finish_timer():
         return None
     try:
         if not _JOB.get("done"):
-            _redraw_view()
-            return 0.4
+            _redraw_if_changed()
+            return OBSERVE_SECONDS
         scene.dwgreader_chat_busy = False
     except ReferenceError:
         release_job(job_id)

@@ -248,6 +248,29 @@ class MeshCacheRegression(unittest.TestCase):
             self.assertIs(again, first)
         self.assertEqual(cache.get("mesh_walks"), 1)
 
+    def test_large_mesh_hashes_a_sample(self):
+        class _Counted:
+            def __init__(self) -> None:
+                self.reads = 0
+                self._items = [_FakeVertex((float(index), 0.0, 0.0)) for index in range(2001)]
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, index: int):
+                self.reads += 1
+                return self._items[index]
+
+            def __iter__(self):
+                raise AssertionError("полный обход вершин")
+
+        mesh = _FakeMesh([])
+        mesh.vertices = _Counted()
+        stamp = scene_changes._mesh_stamp(_FakeObject(mesh), None)
+        self.assertTrue(stamp["sampled"])
+        self.assertIsNone(stamp["coords"])
+        self.assertLessEqual(mesh.vertices.reads, scene_changes._MESH_SAMPLE)
+
     def test_new_capture_walks_again(self):
         mesh = _FakeMesh([(0.0, 0.0, 0.0)])
         obj = _FakeObject(mesh)

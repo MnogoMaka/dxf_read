@@ -492,6 +492,7 @@ def q6_context_and_baseline():
     check(not scene_changes._PENDING.get("conflict"), "own tool flagged as manual conflict")
     probe.location.x = 9.0
     bpy.context.view_layer.update()
+    scene_chat._OBSERVED["at"] = 0.0
     scene_chat._observe_scene()
     check(bool(scene_changes._PENDING.get("conflict")), "manual edit after tool not detected")
 

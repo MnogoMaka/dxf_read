@@ -14,6 +14,8 @@ import bpy
 _NUMBER_STEP = 1e-4
 _MAX_CHECKPOINTS = 8
 _MAX_MESH_COORDS = 2000
+_MESH_SAMPLE = 512
+_MESH_SAMPLE_HEAD = 256
 _CAMERA_REMOVED = "(снята)"
 _SHADER_INPUTS = (
     "Base Color", "Metallic", "Roughness", "IOR", "Alpha",
@@ -27,7 +29,7 @@ _MODIFIER_TYPES = {"FLOAT", "INT", "BOOLEAN", "ENUM", "STRING"}
 
 
 _CHECKPOINTS: dict[str, dict] = {}
-_PENDING: dict = {"token": "", "before": None, "manual": set(), "partial": ""}
+_PENDING: dict = {"token": "", "before": None, "manual": set(), "partial": "", "map": None}
 _TYPE = {
     "MESH": "меш",
     "CURVE": "кривая",
@@ -238,7 +240,17 @@ def _mesh_stamp(obj, cache: dict | None = None) -> dict | None:
     store = total <= _MAX_MESH_COORDS
     coords = [] if store else None
     digest = 0
-    for vertex in vertices:
+    if store:
+        chosen = vertices
+    else:
+        head = min(_MESH_SAMPLE_HEAD, total)
+        chosen = [vertices[index] for index in range(head)]
+        step = max(1, (total - head) // max(1, _MESH_SAMPLE - head))
+        index = head
+        while len(chosen) < _MESH_SAMPLE and index < total:
+            chosen.append(vertices[index])
+            index += step
+    for vertex in chosen:
         point = _round_vector(vertex.co)
         if store:
             coords.append(point)
@@ -262,6 +274,8 @@ def _mesh_stamp(obj, cache: dict | None = None) -> dict | None:
     except Exception:
         pass
     stamp = {"verts": total, "hash": digest, "coords": coords, "topo": (edge_count, poly_count, topo_digest)}
+    if not store:
+        stamp["sampled"] = True
     if key is not None:
         cache[key] = stamp
         cache["mesh_walks"] = cache.get("mesh_walks", 0) + 1
@@ -505,6 +519,18 @@ def mark_user_conflict(uids=None) -> None:
     _PENDING["manual"] = manual
 
 
+def _pending_scene_map(scene):
+    """Дешёвая карта из чата. Нет модуля — повторный снимок всё равно строится."""
+    try:
+        from . import scene_chat
+    except Exception:
+        return None
+    try:
+        return scene_chat._scene_map(scene)
+    except Exception:
+        return None
+
+
 def arm(scene) -> None:
     """Запоминает целевую сцену до инструментов. Карточка не обходит чужие сцены."""
     token = uuid.uuid4().hex[:8]
@@ -518,6 +544,7 @@ def arm(scene) -> None:
     _PENDING["manual"] = set()
     _PENDING["partial"] = ""
     _PENDING["scene"] = scene
+    _PENDING["map"] = _pending_scene_map(scene)
 
 
 def take_result(scene=None) -> dict | None:
@@ -532,7 +559,13 @@ def take_result(scene=None) -> dict | None:
     _PENDING["manual"] = set()
     _PENDING["partial"] = ""
     _PENDING["scene"] = None
+    before_map = _PENDING.get("map")
+    _PENDING["map"] = None
     if not before or not token:
+        return None
+    if isinstance(before_map, dict) and _pending_scene_map(target) == before_map:
+        if target is not None:
+            _clear_token(target)
         return None
     after = capture_scene(target)
     changes = diff_snapshots(before, after)
@@ -590,6 +623,7 @@ def clear_checkpoints() -> None:
     _PENDING["conflict"] = False
     _PENDING["manual"] = set()
     _PENDING["partial"] = ""
+    _PENDING["map"] = None
 
 
 def _objects_by_uid(scene) -> dict:
