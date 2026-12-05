@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
+import shutil
 from collections import OrderedDict
 import re
 import socket
@@ -35,6 +37,9 @@ JOB_STALL_SECONDS = 900.0
 _STALL_TEXT = "Ответ прерван: задание зависло."
 MAX_MESSAGES = 30
 MAX_CHATS = 40
+_CHATS_BROKEN = False
+_CHATS_ERROR = ""
+_CHATS_LOCK_WAIT = 2.0
 TOOL_TEXT_LIMIT = 8000
 _JOB: dict = {
     "id": 0,
@@ -2451,29 +2456,167 @@ def chat_title(items: list) -> str:
     return ""
 
 
-def _read_chats() -> list[dict]:
-    try:
-        payload = json.loads(chats_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+def _chat_rows(payload) -> list[dict]:
     chats = payload.get("chats") if isinstance(payload, dict) else None
     if not isinstance(chats, list):
         return []
     return [chat for chat in chats if isinstance(chat, dict) and str(chat.get("id") or "")]
 
 
-def _write_chats(chats: list[dict]) -> None:
+def _parse_chat_file(path: Path) -> tuple[list[dict], bool]:
+    """(строки, True) если файла нет или он читается. False — файл есть, но он битый."""
+    if not path.is_file():
+        return [], True
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [], False
+    return _chat_rows(payload), True
+
+
+def _archive_corrupt(path: Path) -> None:
+    if not path.is_file():
+        return
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    target = path.with_name(f"chats.corrupt-{stamp}.json")
+    index = 0
+    while target.exists():
+        index += 1
+        target = path.with_name(f"chats.corrupt-{stamp}-{index}.json")
+    try:
+        shutil.copyfile(path, target)
+    except OSError:
+        pass
+
+
+def _read_chats() -> list[dict]:
+    global _CHATS_BROKEN, _CHATS_ERROR
+    path = chats_path()
+    rows, ok = _parse_chat_file(path)
+    if ok:
+        _CHATS_BROKEN = False
+        return rows
+    _archive_corrupt(path)
+    backup = path.with_name("chats.bak.json")
+    saved, bak_ok = _parse_chat_file(backup)
+    if backup.is_file() and bak_ok:
+        _CHATS_BROKEN = False
+        _CHATS_ERROR = ""
+        return saved
+    _CHATS_BROKEN = True
+    _CHATS_ERROR = "файл истории повреждён"
+    return []
+
+
+def _chat_stamp(chat: dict) -> float:
+    try:
+        return float(chat.get("updated") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _merge_chats(snapshot: list[dict], desired: list[dict], disk: list[dict]) -> list[dict]:
+    """Чужие новые чаты сохраняются. Удалённый здесь чат не возвращается со старой копии."""
+    seen = {str(chat.get("id") or ""): chat for chat in snapshot if str(chat.get("id") or "")}
+    want = {str(chat.get("id") or ""): chat for chat in desired if str(chat.get("id") or "")}
+    found = dict(want)
+    for chat in disk:
+        chat_id = str(chat.get("id") or "")
+        if not chat_id:
+            continue
+        if chat_id in want:
+            if _chat_stamp(chat) > _chat_stamp(want[chat_id]):
+                found[chat_id] = chat
+            continue
+        if chat_id not in seen:
+            found[chat_id] = chat
+            continue
+        if _chat_stamp(chat) > _chat_stamp(seen[chat_id]):
+            found[chat_id] = chat
+    return list(found.values())
+
+
+def _acquire_chats_lock(folder: Path):
+    lock = folder / "chats.lock"
+    deadline = time.monotonic() + _CHATS_LOCK_WAIT
+    while True:
+        try:
+            return os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+        except OSError:
+            return None
+
+
+def _release_chats_lock(folder: Path, handle) -> None:
+    if handle is None:
+        return
+    try:
+        os.close(handle)
+    except OSError:
+        pass
+    try:
+        (folder / "chats.lock").unlink()
+    except OSError:
+        pass
+
+
+def _sorted_chats(chats: list[dict]) -> list[dict]:
+    def stamp(chat: dict) -> float:
+        try:
+            return float(chat.get("updated") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return sorted(chats, key=stamp, reverse=True)[:MAX_CHATS]
+
+
+def _write_chats(chats: list[dict], snapshot: list[dict] | None = None) -> None:
+    global _CHATS_BROKEN, _CHATS_ERROR
     path = chats_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = sorted(chats, key=lambda chat: float(chat.get("updated") or 0), reverse=True)[:MAX_CHATS]
-    payload = json.dumps({"chats": fresh}, ensure_ascii=False)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(payload, encoding="utf-8")
+    if _CHATS_BROKEN:
+        recovered = path.with_name(f"chats.recovered-{time.strftime('%Y%m%d%H%M%S')}.json")
+        recovered.write_text(
+            json.dumps({"chats": _sorted_chats(chats)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _CHATS_ERROR = "файл истории повреждён"
+        raise OSError(_CHATS_ERROR)
+    handle = _acquire_chats_lock(path.parent)
+    temporary = path.with_name("chats.tmp")
     try:
-        temporary.replace(path)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
+        disk = _read_chats()
+        merged = _merge_chats(list(snapshot if snapshot is not None else disk), chats, disk)
+        if _CHATS_BROKEN:
+            recovered = path.with_name(f"chats.recovered-{time.strftime('%Y%m%d%H%M%S')}.json")
+            recovered.write_text(
+                json.dumps({"chats": _sorted_chats(merged)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            _CHATS_ERROR = "файл истории повреждён"
+            raise OSError(_CHATS_ERROR)
+        payload = json.dumps({"chats": _sorted_chats(merged)}, ensure_ascii=False)
+        with temporary.open("w", encoding="utf-8", newline="\n") as raw:
+            raw.write(payload)
+            raw.flush()
+            os.fsync(raw.fileno())
+        if path.is_file():
+            try:
+                json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+            else:
+                shutil.copyfile(path, path.with_name("chats.bak.json"))
+        os.replace(temporary, path)
+        _CHATS_BROKEN = False
+        _CHATS_ERROR = ""
+    finally:
+        _release_chats_lock(path.parent, handle)
+        if temporary.is_file() and not path.is_file():
+            temporary.unlink(missing_ok=True)
 
 
 def list_chats() -> list[dict]:
@@ -2503,23 +2646,31 @@ def load_chat(chat_id: str) -> list | None:
     return None
 
 
-def store_chat(chat_id: str, items: list) -> None:
+def store_chat(chat_id: str, items: list) -> bool:
+    global _CHATS_ERROR
     title = chat_title(items)
     if not chat_id or not title:
-        return
+        return False
     items = trim_items(items)
-    kept = [chat for chat in _read_chats() if str(chat.get("id") or "") != chat_id]
+    current = _read_chats()
+    kept = [chat for chat in current if str(chat.get("id") or "") != chat_id]
     kept.append({
         "id": chat_id,
         "title": title,
         "updated": time.time(),
         "items": items,
     })
-    _write_chats(kept)
+    try:
+        _write_chats(kept, current)
+    except OSError as error:
+        _CHATS_ERROR = str(error) or "не удалось записать файл"
+        return False
+    return True
 
 
 def delete_chat(chat_id: str) -> None:
-    _write_chats([chat for chat in _read_chats() if str(chat.get("id") or "") != chat_id])
+    current = _read_chats()
+    _write_chats([chat for chat in current if str(chat.get("id") or "") != chat_id], current)
 
 
 def _scene_chat_id(scene) -> str:
@@ -2589,19 +2740,16 @@ def forget_chat(scene, chat_id: str) -> None:
     scene.dwgreader_chat_id = uuid.uuid4().hex
 
 
-def save_log(scene, items: list) -> None:
+def save_log(scene, items: list) -> bool:
     trimmed = trim_items(items)
     scene.dwgreader_chat_log = json.dumps(trimmed, ensure_ascii=False)
     if not chat_title(items):
-        return
+        return True
     chat_id = _scene_chat_id(scene)
     if not chat_id:
         chat_id = uuid.uuid4().hex
         scene.dwgreader_chat_id = chat_id
-    try:
-        store_chat(chat_id, items)
-    except OSError:
-        pass
+    return store_chat(chat_id, items)
 
 
 def _wrap(text: str, width: int = 48, limit: int = 80) -> list[str]:
@@ -2840,16 +2988,18 @@ def _finish_timer():
     if original_chat and current_chat and original_chat != current_chat:
         saved = load_chat(original_chat) or items
         saved.extend(entries)
-        try:
-            store_chat(original_chat, saved)
-        except OSError:
-            pass
-        scene.dwgreader_status = "Ответ записан в исходный чат"
+        if not store_chat(original_chat, saved):
+            reason = _CHATS_ERROR or "не удалось записать файл"
+            scene.dwgreader_status = f"История не сохранена: {reason}"[:180]
+        else:
+            scene.dwgreader_status = "Ответ записан в исходный чат"
     else:
         if original_chat and hasattr(scene, "dwgreader_chat_id"):
             scene.dwgreader_chat_id = original_chat
         items.extend(entries)
-        save_log(scene, items)
+        if not save_log(scene, items):
+            reason = _CHATS_ERROR or "не удалось записать файл"
+            scene.dwgreader_status = f"История не сохранена: {reason}"[:180]
     release_job(job_id)
     _LIVE["text"] = ""
     _LIVE["tool"] = ""

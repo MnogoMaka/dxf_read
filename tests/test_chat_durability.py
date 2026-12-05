@@ -64,7 +64,6 @@ class DurabilityTests(unittest.TestCase):
         if hasattr(scene_chat, "_CHATS_BROKEN"):
             scene_chat._CHATS_BROKEN = False
 
-    @unittest.skip("этап 7")
     def test_corrupt_file_is_backed_up(self) -> None:
         bak = self.root / "chats.bak.json"
         bak.write_text(json.dumps({"chats": [_chat("old", "был", 1)]}), encoding="utf-8")
@@ -77,7 +76,6 @@ class DurabilityTests(unittest.TestCase):
         self.assertIn("old", ids)
         self.assertIn("new", ids)
 
-    @unittest.skip("этап 7")
     def test_broken_file_is_not_overwritten(self) -> None:
         (self.root / "chats.bak.json").write_text("{", encoding="utf-8")
         self.chats.write_text("{", encoding="utf-8")
@@ -86,7 +84,6 @@ class DurabilityTests(unittest.TestCase):
         self.assertEqual(self.chats.read_text(encoding="utf-8"), "{")
         self.assertTrue(list(self.root.glob("chats.recovered-*.json")))
 
-    @unittest.skip("этап 7")
     def test_concurrent_merge_keeps_both(self) -> None:
         self.chats.write_text(json.dumps({"chats": [_chat("a", "первый", 1)]}), encoding="utf-8")
         real_read = scene_chat._read_chats
@@ -109,6 +106,7 @@ class DurabilityTests(unittest.TestCase):
 
     def test_save_as_does_not_drop_the_reply(self) -> None:
         scene = _Scene()
+        scene.dwgreader_chat_log = json.dumps([{"role": "user", "text": "вопрос"}], ensure_ascii=False)
         scene_chat.bpy.data = types.SimpleNamespace(scenes=[scene], filepath="one.blend", objects=[])
         scene_chat.bpy.context = types.SimpleNamespace(
             scene=scene,
