@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import re
 import socket
 import ssl
 import tempfile
@@ -57,7 +58,12 @@ _SCENE_KEY = "dwgreader_scene_key"
 _PORT = {"at": 0.0, "open": False}
 _TRANSCRIPT: list = []
 _DISABLED: set[str] = set()
-_TURN_STATE: dict[int, str] = {}
+_DISABLED_AT: dict[str, float] = {}
+_TURN_STATE: dict[tuple, str] = {}
+_CAP_KEY: tuple = ()
+_ACTIVE_CHAT = ""
+_CAP_NOTICE = False
+CAPABILITY_TTL = 3600.0
 _CANCEL = threading.Event()
 READ_TIMEOUT = 600.0
 HEADER_TIMEOUT = 90.0
@@ -236,9 +242,11 @@ COMPLETION_TOOLS = [
 
 
 class ChatError(Exception):
-    def __init__(self, message: str, code: str = "") -> None:
+    def __init__(self, message: str, code: str = "", http: int = 0, raw: str = "") -> None:
         super().__init__(message)
         self.code = code
+        self.http = int(http or 0)
+        self.raw = raw
 
 
 def uses_chatgpt() -> bool:
@@ -566,6 +574,10 @@ class _Replay:
         with self._lock:
             return self._items.get(self.key(text, call_ids))
 
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
 
 _REPLAY = _Replay()
 
@@ -599,32 +611,122 @@ def _error_code(raw: str) -> str:
     return ""
 
 
-def _feature_for(raw: str) -> str | None:
+_PARAM_FEATURES = {
+    "reasoning.effort": "reasoning_effort",
+    "reasoning.summary": "reasoning_summary",
+    "include": "include",
+    "prompt_cache_key": "prompt_cache_key",
+    "function_call_output": "tool_images",
+    "input_image": "tool_images",
+    "turn_state": "turn_state",
+    "x-codex-turn-state": "turn_state",
+}
+_PARAM_CODES = {"unknown_parameter", "unsupported_parameter", "invalid_value"}
+_CAP_STATUS = "Часть возможностей отключена сервером"
+
+
+def _account_id() -> str:
+    try:
+        session = chatgpt_auth.load_session()
+    except Exception:
+        return ""
+    if not isinstance(session, dict):
+        return ""
+    return str(session.get("subject") or session.get("email") or "")
+
+
+def _capability_key(model: str, api: dict | None) -> tuple:
+    if api:
+        base = str(api.get("base_url") or "").strip() or "chatgpt"
+    else:
+        base = "chatgpt"
+    return (str(model or ""), base, _account_id())
+
+
+def _bind_capabilities(model: str, api: dict | None, chat_id: str = "") -> None:
+    """Смена модели, адреса или чата сбрасывает отключения. Рассуждение чужой модели не переигрывается."""
+    global _CAP_KEY, _ACTIVE_CHAT
+    key = _capability_key(model, api)
+    chat = str(chat_id or "")
+    if key != _CAP_KEY:
+        _DISABLED.clear()
+        _DISABLED_AT.clear()
+        _TURN_STATE.clear()
+        _REPLAY.clear()
+        _CAP_KEY = key
+    elif chat != _ACTIVE_CHAT:
+        _TURN_STATE.clear()
+    _ACTIVE_CHAT = chat
+
+
+def _state_key(items: list) -> tuple:
+    return (str(_ACTIVE_CHAT or ""), _turn_index(items))
+
+
+def _error_body(raw: str) -> dict:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
-        payload = {}
-    err = payload.get("error") if isinstance(payload, dict) else {}
-    if not isinstance(err, dict):
-        err = {}
-    detail = payload.get("detail") if isinstance(payload, dict) else ""
-    pieces = (str(err.get("param") or ""), str(err.get("message") or ""), str(detail or ""))
-    for where in (piece.lower() for piece in pieces):
-        if "prompt_cache_key" in where:
-            return "prompt_cache_key"
-        if "effort" in where:
-            return "reasoning_effort"
-        if "summary" in where:
-            return "reasoning_summary"
-        if where.startswith("include") or "encrypted_content" in where:
-            return "include"
-        if ".output" in where or "function_call_output" in where:
-            return "tool_images"
-        if "not found" in where and ("item" in where or "store" in where):
-            return "replay_ids"
-        if "turn-state" in where or "turn_state" in where:
-            return "turn_state"
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    err = payload.get("error")
+    return err if isinstance(err, dict) else {}
+
+
+def _exact_param(message: str) -> str | None:
+    for name in sorted(_PARAM_FEATURES, key=len, reverse=True):
+        if re.search(r"(?<![A-Za-z0-9_.])" + re.escape(name) + r"(?![A-Za-z0-9_.])", message):
+            return _PARAM_FEATURES[name]
     return None
+
+
+def _feature_for(raw: str) -> str | None:
+    err = _error_body(raw)
+    param = str(err.get("param") or "").strip()
+    if param in _PARAM_FEATURES:
+        return _PARAM_FEATURES[param]
+    code = str(err.get("code") or "").strip()
+    message = str(err.get("message") or "")
+    if code in _PARAM_CODES:
+        found = _exact_param(message)
+        if found:
+            return found
+    low = message.lower()
+    if "not found" in low and ("item" in low or "store" in low):
+        return "replay_ids"
+    return None
+
+
+def _feature_off(name: str) -> bool:
+    """Просроченный флаг снимается и пробуется один раз. Новый 400 ставит его снова."""
+    if name not in _DISABLED:
+        return False
+    at = float(_DISABLED_AT.get(name) or 0.0)
+    if time.monotonic() - at > CAPABILITY_TTL:
+        _DISABLED.discard(name)
+        return False
+    return True
+
+
+def _disable_feature(name: str) -> None:
+    global _CAP_NOTICE
+    if name not in _DISABLED:
+        _CAP_NOTICE = True
+    _DISABLED.add(name)
+    _DISABLED_AT[name] = time.monotonic()
+
+
+def _take_capability_notice() -> bool:
+    global _CAP_NOTICE
+    if not _CAP_NOTICE:
+        return False
+    _CAP_NOTICE = False
+    return True
+
+
+def _http_failure(raw: str, http: int, code: str) -> ChatError:
+    return ChatError(_failure_text(raw, http), code, http, raw)
 
 
 def _request_payload(model: str, items: list) -> dict:
@@ -637,15 +739,15 @@ def _request_payload(model: str, items: list) -> dict:
         "stream": True,
     }
     reasoning = {}
-    if "reasoning_effort" not in _DISABLED:
+    if not _feature_off("reasoning_effort"):
         reasoning["effort"] = "high"
-    if "reasoning_summary" not in _DISABLED:
+    if not _feature_off("reasoning_summary"):
         reasoning["summary"] = "auto"
     if reasoning:
         body["reasoning"] = reasoning
-    if "include" not in _DISABLED:
+    if not _feature_off("include"):
         body["include"] = ["reasoning.encrypted_content"]
-    if "prompt_cache_key" not in _DISABLED:
+    if not _feature_off("prompt_cache_key"):
         body["prompt_cache_key"] = _cache_key()
     return body
 
@@ -657,10 +759,10 @@ def _request_headers(token: str, items: list) -> dict:
         "Authorization": f"Bearer {token}",
         "User-Agent": "DWGREADER/1.0",
     }
-    if "prompt_cache_key" not in _DISABLED:
+    if not _feature_off("prompt_cache_key"):
         headers["session_id"] = _session_id()
-    if "turn_state" not in _DISABLED:
-        state = _TURN_STATE.get(_turn_index(items), "")
+    if not _feature_off("turn_state"):
+        state = _TURN_STATE.get(_state_key(items), "")
         if state:
             headers["x-codex-turn-state"] = state
     return headers
@@ -794,7 +896,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
     while True:
         if _CANCEL.is_set():
             raise ChatError("Отменено", "cancelled")
-        if "replay_ids" in _DISABLED or "replay" in _DISABLED:
+        if _feature_off("replay_ids") or _feature_off("replay"):
             _strip_replay_ids(items)
         payload = _request_payload(model, items)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -819,21 +921,20 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
                 if fresh:
                     token_now = fresh
                     continue
-            feature = _feature_for(raw) if error.code == 400 else None
+            feature = _feature_for(raw) if error.code in {400, 422} else None
             if feature == "replay_ids" and "replay_ids" in _DISABLED:
                 feature = "replay"
             if feature == "tool_images":
-                _DISABLED.add("tool_images")
-                raise ChatError(_failure_text(raw, error.code), code)
+                raise _http_failure(raw, error.code, code)
             if feature and feature not in refused:
                 refused.add(feature)
-                _DISABLED.add(feature)
+                _disable_feature(feature)
                 if feature == "turn_state":
                     _TURN_STATE.clear()
                 continue
             retry_http = error.code in {429, 500, 502, 503, 504} and code not in _NO_RETRY_CODES
             if not retry_http or attempt >= len(RETRY_DELAYS):
-                raise ChatError(_failure_text(raw, error.code), code)
+                raise _http_failure(raw, error.code, code)
             waited = _pause_retry(attempt, error.headers, waited, "ChatGPT не ответил после нескольких попыток")
             attempt += 1
             continue
@@ -849,8 +950,8 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
             state = str(response.headers.get("x-codex-turn-state") or "")
         except Exception:
             state = ""
-        if state and "turn_state" not in _DISABLED:
-            _TURN_STATE[_turn_index(items)] = state
+        if state and not _feature_off("turn_state"):
+            _TURN_STATE[_state_key(items)] = state
         _arm_body_timeout(response)
         deadline = time.monotonic() + min(STREAM_DEADLINE, float(READ_TIMEOUT))
         watchdog = _Watchdog(response, deadline)
@@ -1431,13 +1532,13 @@ def _history_items(items: list) -> list:
             follower += 1
         text = str(item.get("text") or "")
         call_ids = [str(value) for value in item.get("call_ids") or []]
-        cached = None if "replay" in _DISABLED else _REPLAY.get(text, call_ids)
+        cached = None if _feature_off("replay") else _REPLAY.get(text, call_ids)
         if cached:
             for part in cached:
                 replayed = _replay_item(part) if isinstance(part, dict) else None
                 if replayed is None:
                     continue
-                if "replay_ids" in _DISABLED or "replay" in _DISABLED:
+                if _feature_off("replay_ids") or _feature_off("replay"):
                     replayed.pop("id", None)
                 converted.append(replayed)
         else:
@@ -1459,7 +1560,7 @@ def _history_items(items: list) -> list:
             if not tool.get("call_id"):
                 continue
             output_text = str(tool.get("output") if tool.get("output") is not None else tool.get("text") or "")
-            image = "" if "tool_images" in _DISABLED else str(tool.get("image") or "")
+            image = "" if _feature_off("tool_images") else str(tool.get("image") or "")
             converted.append({
                 "type": "function_call_output",
                 "call_id": tool.get("call_id"),
@@ -1510,9 +1611,26 @@ def _tool_output(text: str, image_path: str) -> str | list:
     ]
 
 
-def _image_refused(message: str) -> bool:
-    low = message.lower()
-    return "image" in low or "input_image" in low
+def _items_have_images(items: list) -> bool:
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("output", "content"):
+            parts = item.get(key)
+            if not isinstance(parts, list):
+                continue
+            if any(isinstance(part, dict) and part.get("type") == "input_image" for part in parts):
+                return True
+    return False
+
+
+def _image_refusal(error: ChatError) -> bool:
+    """Картинку отсоединяем только по точному отказу маршрута, не по слову image в тексте."""
+    if int(getattr(error, "http", 0) or 0) not in {400, 422}:
+        return False
+    err = _error_body(str(getattr(error, "raw", "") or ""))
+    blob = str(err.get("param") or "") + "\n" + str(err.get("message") or "")
+    return "function_call_output" in blob or "input_image" in blob
 
 
 def _detach_tool_images(items: list) -> bool:
@@ -1552,8 +1670,8 @@ def _ask(token: str, model: str, items: list, on_text, on_tool, on_summary) -> d
     try:
         return _post(token, model, items, on_text=on_text, on_tool=on_tool, on_summary=on_summary)
     except ChatError as error:
-        if ("tool_images" in _DISABLED or _image_refused(str(error))) and _detach_tool_images(items):
-            _DISABLED.add("tool_images")
+        if _image_refusal(error) and _items_have_images(items) and _detach_tool_images(items):
+            _disable_feature("tool_images")
             return _post(token, model, items, on_text=on_text, on_tool=on_tool, on_summary=on_summary)
         raise
 
@@ -1756,9 +1874,11 @@ def _complete_turn_api(
     api: dict,
     on_text,
     on_tool,
+    chat_id: str = "",
 ) -> tuple[str, str]:
     """Тот же цикл инструментов, через OpenAI-совместимый chat/completions."""
     global _TRANSCRIPT
+    _bind_capabilities(model, api, chat_id)
     messages = _completion_messages(history, user_text, user_images)
     image = ""
     text = ""
@@ -1870,11 +1990,13 @@ def complete_turn(
     on_tool=None,
     user_images: list | None = None,
     api: dict | None = None,
+    chat_id: str = "",
 ) -> tuple[str, str]:
     """Ответ модели и путь к снимку, если она смотрела вьюпорт."""
     global _TRANSCRIPT
+    _bind_capabilities(model, api, chat_id)
     if api:
-        return _complete_turn_api(model, history, user_text, user_images, api, on_text, on_tool)
+        return _complete_turn_api(model, history, user_text, user_images, api, on_text, on_tool, chat_id)
     items = _history_items(history)
     items.append({"role": "user", "content": user_parts(user_text, user_images)})
     image = ""
@@ -2388,8 +2510,11 @@ def _finish_timer():
     card = scene_changes.take_result(scene)
     if card:
         entries.append(card)
+    notice = _take_capability_notice()
     if any(isinstance(entry, dict) and entry.get("truncated") for entry in entries):
         scene.dwgreader_status = "Ответ оборван (поток прерван)"
+    elif notice and not _JOB.get("error"):
+        scene.dwgreader_status = _CAP_STATUS
     original_chat = str(_JOB.get("chat_id") or "")
     current_chat = str(getattr(scene, "dwgreader_chat_id", "") or "")
     if original_chat and current_chat and original_chat != current_chat:
@@ -2434,7 +2559,10 @@ def _worker(
     _LIVE["summary"] = ""
     _TRANSCRIPT = []
     try:
-        text, image = complete_turn(token, model, history, user_text, user_images=user_images, api=api)
+        text, image = complete_turn(
+            token, model, history, user_text,
+            user_images=user_images, api=api, chat_id=str(_JOB.get("chat_id") or ""),
+        )
     except ChatError as error:
         store_job(
             job_id, error=str(error), text="", image="",
