@@ -26,6 +26,8 @@ from .mcp_bridge import BridgeError, port_open, send_command
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 MAX_ROUNDS = 12
+MAX_TOOL_FAILURES = 4
+MAX_SAME_FAILURE = 2
 MAX_MESSAGES = 30
 MAX_CHATS = 40
 _JOB: dict = {
@@ -869,13 +871,80 @@ def _image_item(path: str) -> dict:
 
 
 def _call_args(raw) -> dict:
-    if isinstance(raw, dict):
-        return raw
+    """Старая обёртка. Боевой путь разбирает аргументы через parse_tool_args."""
+    parsed, _error = parse_tool_args("", raw)
+    return parsed
+
+
+def parse_tool_args(name: str, raw) -> tuple[dict, str]:
+    """({}, "") если всё хорошо; ({}, "код ошибки: текст") если нельзя исполнять."""
+    if raw is None or raw == "":
+        parsed: object = {}
+    elif isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}, "arguments_incomplete: аргументы инструмента оборваны"
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+    else:
+        return {}, "arguments_not_object: аргументы должны быть объектом"
+    if not isinstance(parsed, dict):
+        return {}, "arguments_not_object: аргументы должны быть объектом"
+    spec = _BY_NAME.get(name)
+    required = list(spec["required"]) if spec else []
+    for field in required:
+        if field not in parsed or parsed[field] is None:
+            return {}, f"missing_{field}: не хватает поля {field}"
+    if name == "execute_blender_code":
+        code = parsed.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return {}, "empty_code: пустой код"
+    for field in required:
+        value = parsed.get(field)
+        if isinstance(value, str) and not value.strip():
+            return {}, f"missing_{field}: не хватает поля {field}"
+    if name == "look":
+        parsed["max_size"] = _look_size(parsed.get("max_size"))
+    return parsed, ""
+
+
+def _look_size(raw) -> int:
+    if raw is None or raw == "":
+        return 1400
     try:
-        parsed = json.loads(raw or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        size = int(raw)
+    except (TypeError, ValueError):
+        return 1400
+    return max(256, min(4096, size))
+
+
+def _note_argument_failure(name: str, raw, call_id, detail: str, recorded: list) -> None:
+    recorded.append({
+        "role": "tool",
+        "text": name,
+        "name": name,
+        "call_id": call_id,
+        "arguments": raw if isinstance(raw, str) else json.dumps(raw or {}, ensure_ascii=False),
+        "output": f"invalid_arguments: {detail}",
+    })
+
+
+def _stop_failed_tools(failures: int, same: dict, kind: str, recorded: list) -> None:
+    if failures > MAX_TOOL_FAILURES or same.get(kind, 0) > MAX_SAME_FAILURE:
+        recorded.append({
+            "role": "assistant",
+            "text": "Инструмент несколько раз завершился ошибкой. Ход остановлен.",
+            "call_ids": [],
+        })
+        raise ChatError("Инструмент несколько раз завершился ошибкой. Ход остановлен.")
+
+
+def _count_argument_failure(detail: str, failures: int, same: dict) -> tuple[int, str]:
+    kind = detail.split(":", 1)[0]
+    failures += 1
+    same[kind] = same.get(kind, 0) + 1
+    return failures, kind
 
 
 def _socket_params(spec: dict, args: dict) -> dict:
@@ -1497,6 +1566,8 @@ def _complete_turn_api(
     image = ""
     text = ""
     recorded: list = []
+    failures = 0
+    same_failures: dict[str, int] = {}
     try:
         for _round in range(MAX_ROUNDS):
             if _CANCEL.is_set():
@@ -1538,7 +1609,22 @@ def _complete_turn_api(
                 _remember_step(name)
                 if on_tool is not None:
                     on_tool(name)
-                output_text, shot = _run_tool(name, _call_args(call["function"]["arguments"]))
+                raw_args = call["function"]["arguments"]
+                args, arg_error = parse_tool_args(name, raw_args)
+                if arg_error:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(
+                            {"ok": False, "error": "invalid_arguments", "detail": arg_error},
+                            ensure_ascii=False,
+                        ),
+                    })
+                    _note_argument_failure(name, raw_args, call["id"], arg_error, recorded)
+                    failures, kind = _count_argument_failure(arg_error, failures, same_failures)
+                    _stop_failed_tools(failures, same_failures, kind, recorded)
+                    continue
+                output_text, shot = _run_tool(name, args)
                 if shot:
                     image = shot
                     _LIVE["image"] = shot
@@ -1597,6 +1683,8 @@ def complete_turn(
     image = ""
     text = ""
     recorded: list = []
+    failures = 0
+    same_failures: dict[str, int] = {}
 
     def note_text(value: str) -> None:
         _LIVE["text"] = value
@@ -1654,7 +1742,22 @@ def complete_turn(
                 items.append(_call_item(call))
                 name = _tool_name(str(call.get("name") or ""))
                 note_tool(name)
-                output_text, shot = _run_tool(name, _call_args(call.get("arguments")))
+                raw_args = call.get("arguments")
+                args, arg_error = parse_tool_args(name, raw_args)
+                if arg_error:
+                    items.append({
+                        "type": "function_call_output",
+                        "call_id": call.get("call_id"),
+                        "output": json.dumps(
+                            {"ok": False, "error": "invalid_arguments", "detail": arg_error},
+                            ensure_ascii=False,
+                        ),
+                    })
+                    _note_argument_failure(name, raw_args, call.get("call_id"), arg_error, recorded)
+                    failures, kind = _count_argument_failure(arg_error, failures, same_failures)
+                    _stop_failed_tools(failures, same_failures, kind, recorded)
+                    continue
+                output_text, shot = _run_tool(name, args)
                 if shot:
                     image = shot
                     _LIVE["image"] = shot
