@@ -998,5 +998,63 @@ class ChangeCardTests(unittest.TestCase):
         self.assertFalse(missing)
 
 
+class SceneInfoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.previous = scene_chat.send_command
+        scene_chat._CANCEL.clear()
+
+    def tearDown(self) -> None:
+        scene_chat.send_command = self.previous
+        scene_chat._CANCEL.clear()
+
+    def test_scene_error_skips_the_selection(self) -> None:
+        calls = []
+
+        def fake(command, params=None, **_kwargs):
+            calls.append(command)
+            return {"error": "no_scene", "message": "сцена недоступна"}
+
+        scene_chat.send_command = fake
+        text, image = scene_chat._dispatch_tool("get_scene_info", {})
+        self.assertEqual(calls, ["get_scene_info"])
+        self.assertIn("сцена недоступна", text)
+        self.assertNotIn("Выделение", text)
+        self.assertIsNone(image)
+
+    def test_closed_selection_keeps_the_summary(self) -> None:
+        def fake(command, params=None, **_kwargs):
+            if command == "execute_code":
+                raise scene_chat.BridgeError("Соединение с MCP закрыто")
+            return {"objects": 1}
+
+        scene_chat.send_command = fake
+        text, image = scene_chat._dispatch_tool("get_scene_info", {})
+        self.assertIn("objects", text)
+        self.assertIn("Выделение не прочитано", text)
+        self.assertIn("закрыто", text)
+        self.assertIsNone(image)
+
+    def test_selection_cancel_stops_the_turn(self) -> None:
+        def fake(command, params=None, **_kwargs):
+            if command == "execute_code":
+                scene_chat._CANCEL.set()
+                raise scene_chat.BridgeError("Отменено")
+            return {"objects": 1}
+
+        scene_chat.send_command = fake
+        with self.assertRaises(scene_chat.ChatError) as caught:
+            scene_chat._dispatch_tool("get_scene_info", {})
+        self.assertEqual(caught.exception.code, "cancelled")
+
+    def test_dead_server_still_stops_the_summary(self) -> None:
+        def fake(command, params=None, **_kwargs):
+            raise scene_chat.BridgeError("Сервер MCP не запущен")
+
+        scene_chat.send_command = fake
+        with self.assertRaises(scene_chat.ChatError) as caught:
+            scene_chat._dispatch_tool("get_scene_info", {})
+        self.assertIn("не запущен", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1355,12 +1355,15 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
         return f"Неизвестный инструмент {name}", None
     try:
         if name == "get_scene_info":
-            summary = _render_tool_value(_mcp("get_scene_info", guarded()))
+            summary_raw = _mcp("get_scene_info", guarded())
+            if isinstance(summary_raw, dict) and summary_raw.get("error"):
+                return str(summary_raw.get("message") or summary_raw["error"]), None
+            summary = _render_tool_value(summary_raw)
             try:
                 picked = _render_tool_value(_mcp("execute_code", guarded({"code": _SELECTION_CODE})))
             except BridgeError as error:
-                if "не запущен" in str(error) or "закрыто" in str(error):
-                    raise
+                if _CANCEL.is_set() or str(error) == "Отменено":
+                    raise ChatError("Отменено", "cancelled") from error
                 picked = f"Выделение не прочитано: {error}"
             return _as_text(f"{summary}\n{picked}"), None
         if name == "look":
