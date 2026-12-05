@@ -403,7 +403,7 @@ def _items(context) -> list[dict]:
     chat = _chat()
     scene = context.scene
     rows = []
-    for index, item in enumerate(chat.load_log(scene)[-40:]):
+    for index, item in enumerate(chat.load_log(scene)):
         role = item.get("role")
         if role == "tool":
             name = str(item.get("name") or item.get("text") or "Инструмент")

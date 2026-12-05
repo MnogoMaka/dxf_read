@@ -1161,17 +1161,6 @@ def user_parts(text: str, images: list | None = None) -> list:
     return parts
 
 
-def _image_item(path: str) -> dict:
-    encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
-    return {
-        "role": "user",
-        "content": [
-            {"type": "input_text", "text": "Снимок вьюпорта."},
-            {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"},
-        ],
-    }
-
-
 def _call_args(raw) -> dict:
     """Старая обёртка. Боевой путь разбирает аргументы через parse_tool_args."""
     parsed, _error = parse_tool_args("", raw)
@@ -2882,6 +2871,19 @@ def draw(layout, context) -> None:
         layout.operator("dwgreader.chat_view", text="Показать окно чата")
 
 
+def _reply_status() -> str:
+    prefs = None
+    try:
+        prefs = _prefs(bpy.context)
+    except Exception:
+        prefs = None
+    try:
+        label = model_label(prefs)
+    except Exception:
+        label = ""
+    return label or "Ответ модели"
+
+
 def _prefs(context):
     addon = context.preferences.addons.get(__package__)
     return addon.preferences if addon is not None else None
@@ -2995,7 +2997,7 @@ def _finish_timer():
         scene.dwgreader_status = text[:180]
         entries.append({"role": "assistant", "text": text})
     else:
-        scene.dwgreader_status = "Ответ ChatGPT"
+        scene.dwgreader_status = _reply_status()
         if not entries:
             entry = {"role": "assistant", "text": str(_JOB.get("text") or "")}
             if _JOB.get("image"):

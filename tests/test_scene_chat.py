@@ -1006,6 +1006,14 @@ class ChangeCardTests(unittest.TestCase):
         self.assertFalse(missing)
 
 
+class ReplyStatusTests(unittest.TestCase):
+    def test_reply_status_uses_the_model_or_a_plain_label(self) -> None:
+        with patch.object(scene_chat, "model_label", return_value="gpt-test"):
+            self.assertEqual(scene_chat._reply_status(), "gpt-test")
+        with patch.object(scene_chat, "model_label", return_value=""):
+            self.assertEqual(scene_chat._reply_status(), "Ответ модели")
+
+
 class SceneInfoTests(unittest.TestCase):
     def setUp(self) -> None:
         self.previous = scene_chat.send_command
