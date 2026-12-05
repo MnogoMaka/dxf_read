@@ -1175,14 +1175,11 @@ def release_job(job_id: int) -> None:
 
 
 def _job_scene_current() -> bool:
-    """Ранний отказ в worker. Авторитетная проверка — на стороне сервера в основном потоке."""
+    """Ранний отказ в worker без чтения bpy. Save As путь не меняет, другой файл растит _FILE_GEN."""
     expected = str(_JOB.get("scene_key") or "")
     if not expected or not _JOB.get("active"):
         return True
     if int(_FILE_GEN["value"]) != int(_JOB.get("file_gen") or 0):
-        return False
-    filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
-    if filepath != str(_JOB.get("filepath") or ""):
         return False
     observed = str(_OBSERVED.get("scene_key") or "")
     if not observed:
@@ -2326,8 +2323,7 @@ def _finish_timer():
     if not _JOB.get("active"):
         return None
     job_id = int(_JOB.get("id") or 0)
-    filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
-    if filepath != str(_JOB.get("filepath") or "") or int(_FILE_GEN["value"]) != int(_JOB.get("file_gen") or 0):
+    if int(_FILE_GEN["value"]) != int(_JOB.get("file_gen") or 0):
         origin = find_scene(str(_JOB.get("scene_key") or ""), int(_JOB.get("scene_uid") or 0))
         if origin is not None:
             try:

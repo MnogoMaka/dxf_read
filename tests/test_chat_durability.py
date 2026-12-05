@@ -107,7 +107,6 @@ class DurabilityTests(unittest.TestCase):
         ids = {chat["id"] for chat in real_read()}
         self.assertEqual(ids, {"a", "b", "c"})
 
-    @unittest.skip("этап 3")
     def test_save_as_does_not_drop_the_reply(self) -> None:
         scene = _Scene()
         scene_chat.bpy.data = types.SimpleNamespace(scenes=[scene], filepath="one.blend", objects=[])

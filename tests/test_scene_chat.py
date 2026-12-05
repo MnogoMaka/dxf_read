@@ -900,6 +900,8 @@ class JobBindingTests(unittest.TestCase):
         self.scene_a.dwgreader_chat_busy = True
         self.bpy.data.scenes = [self.scene_a, self.scene_b]
         scene_chat.store_job(fresh, error="", text="чужой файл", image="", tools=[], entries=[])
+        # Другой файл — это load_post и рост _FILE_GEN. Save As меняет только путь и ответ сохраняет.
+        scene_chat._FILE_GEN["value"] = int(scene_chat._FILE_GEN["value"]) + 1
         self.bpy.data.filepath = "other.blend"
         self.bpy.context.scene = self.scene_b
         self.assertIsNone(scene_chat._finish_timer())
