@@ -1670,10 +1670,56 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
         return f"Ошибка MCP: {message}", None
 
 
+_ORPHAN_TOOL_LOGGED = False
+
+
+def _log_orphan_tool() -> None:
+    global _ORPHAN_TOOL_LOGGED
+    if _ORPHAN_TOOL_LOGGED:
+        return
+    _ORPHAN_TOOL_LOGGED = True
+    print("Журнал начался со строки инструмента без ответа ассистента")
+
+
+def _append_tool_exchange(converted: list, tools: list, *, calls: bool = True) -> None:
+    if calls:
+        for tool in tools:
+            if not tool.get("call_id"):
+                continue
+            converted.append(_call_item({
+                "call_id": tool.get("call_id"),
+                "name": tool.get("name") or tool.get("text"),
+                "arguments": tool.get("arguments") or "{}",
+            }))
+    for tool in tools:
+        if not tool.get("call_id"):
+            continue
+        output_text = str(tool.get("output") if tool.get("output") is not None else tool.get("text") or "")
+        image = "" if _feature_off("tool_images") else str(tool.get("image") or "")
+        converted.append({
+            "type": "function_call_output",
+            "call_id": tool.get("call_id"),
+            "output": _tool_output(output_text, image),
+        })
+
+
 def _history_items(items: list) -> list:
     """Журнал сцены становится input Responses. Строка инструмента не превращается в реплику пользователя."""
     converted = []
     index = 0
+    if items and isinstance(items[0], dict) and items[0].get("role") == "tool":
+        tools = []
+        while index < len(items) and isinstance(items[index], dict) and items[index].get("role") == "tool":
+            tools.append(items[index])
+            index += 1
+        if tools:
+            _log_orphan_tool()
+            converted.append({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "(предыдущий шаг)"}],
+            })
+            _append_tool_exchange(converted, tools)
     while index < len(items):
         item = items[index]
         role = item.get("role")
@@ -1703,6 +1749,7 @@ def _history_items(items: list) -> list:
                 if _feature_off("replay_ids") or _feature_off("replay"):
                     replayed.pop("id", None)
                 converted.append(replayed)
+            _append_tool_exchange(converted, tools, calls=False)
         else:
             if text:
                 converted.append({
@@ -1710,24 +1757,7 @@ def _history_items(items: list) -> list:
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": text}],
                 })
-            for tool in tools:
-                if not tool.get("call_id"):
-                    continue
-                converted.append(_call_item({
-                    "call_id": tool.get("call_id"),
-                    "name": tool.get("name") or tool.get("text"),
-                    "arguments": tool.get("arguments") or "{}",
-                }))
-        for tool in tools:
-            if not tool.get("call_id"):
-                continue
-            output_text = str(tool.get("output") if tool.get("output") is not None else tool.get("text") or "")
-            image = "" if _feature_off("tool_images") else str(tool.get("image") or "")
-            converted.append({
-                "type": "function_call_output",
-                "call_id": tool.get("call_id"),
-                "output": _tool_output(output_text, image),
-            })
+            _append_tool_exchange(converted, tools)
         index = follower
     return converted
 
@@ -2297,6 +2327,25 @@ def chats_path() -> Path:
     return chatgpt_auth.storage_dir() / "chats.json"
 
 
+def trim_items(items, limit: int = MAX_MESSAGES) -> list:
+    """Оставляет целые блоки: user + assistant + следующие tool + changes."""
+    if limit <= 0:
+        return []
+    blocks: list[list] = []
+    current: list = []
+    for item in reversed(list(items or [])):
+        current.append(item)
+        if isinstance(item, dict) and item.get("role") == "user":
+            blocks.append(list(reversed(current)))
+            current = []
+    kept: list = []
+    for block in blocks:
+        if len(kept) + len(block) > limit:
+            break
+        kept = block + kept
+    return kept
+
+
 def chat_title(items: list) -> str:
     """Первая реплика пользователя. Снимок без текста называется отдельно."""
     for item in items:
@@ -2371,12 +2420,13 @@ def store_chat(chat_id: str, items: list) -> None:
     title = chat_title(items)
     if not chat_id or not title:
         return
+    items = trim_items(items)
     kept = [chat for chat in _read_chats() if str(chat.get("id") or "") != chat_id]
     kept.append({
         "id": chat_id,
         "title": title,
         "updated": time.time(),
-        "items": items[-MAX_MESSAGES:],
+        "items": items,
     })
     _write_chats(kept)
 
@@ -2422,7 +2472,7 @@ def use_chat(scene, chat_id: str) -> bool:
     if items is None:
         return False
     _remember_current(scene)
-    scene.dwgreader_chat_log = json.dumps(items[-MAX_MESSAGES:], ensure_ascii=False)
+    scene.dwgreader_chat_log = json.dumps(trim_items(items), ensure_ascii=False)
     scene.dwgreader_chat_id = chat_id
     return True
 
@@ -2441,16 +2491,16 @@ def forget_chat(scene, chat_id: str) -> None:
 
 
 def save_log(scene, items: list) -> None:
-    trimmed = items[-MAX_MESSAGES:]
+    trimmed = trim_items(items)
     scene.dwgreader_chat_log = json.dumps(trimmed, ensure_ascii=False)
-    if not chat_title(trimmed):
+    if not chat_title(items):
         return
     chat_id = _scene_chat_id(scene)
     if not chat_id:
         chat_id = uuid.uuid4().hex
         scene.dwgreader_chat_id = chat_id
     try:
-        store_chat(chat_id, trimmed)
+        store_chat(chat_id, items)
     except OSError:
         pass
 

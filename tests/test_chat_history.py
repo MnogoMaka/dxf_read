@@ -58,7 +58,6 @@ def _turns(count: int) -> list[dict]:
     return items
 
 
-@unittest.skip("этап 6")
 class HistoryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -110,6 +109,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(saved[0]["title"], "Первый заголовок")
         self.assertEqual(saved[0]["items"][0]["role"], "user")
 
+    @unittest.skip("этап 6")
     def test_replay_collision_uses_seq(self) -> None:
         scene_chat._REPLAY.put("одинаково", ["c1"], [{"type": "reasoning", "encrypted_content": "A"}], seq="1")
         scene_chat._REPLAY.put("одинаково", ["c1"], [{"type": "reasoning", "encrypted_content": "B"}], seq="2")
@@ -118,6 +118,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(first[0]["encrypted_content"], "A")
         self.assertEqual(second[0]["encrypted_content"], "B")
 
+    @unittest.skip("этап 6")
     def test_replay_lru_cap(self) -> None:
         for index in range(51):
             scene_chat._REPLAY.put(f"text-{index}", [], [{"type": "message", "n": index}], seq=str(index))
@@ -125,12 +126,14 @@ class HistoryTests(unittest.TestCase):
         self.assertIsNone(scene_chat._REPLAY.get("text-0", [], seq="0"))
         self.assertIsNotNone(scene_chat._REPLAY.get("text-50", [], seq="50"))
 
+    @unittest.skip("этап 6")
     def test_missing_photo_is_reported(self) -> None:
         missing = str(Path(self.tmp.name) / "gone.png")
         parts = scene_chat.user_parts("смотри", [missing])
         blob = json.dumps(parts, ensure_ascii=False)
         self.assertIn("Не удалось приложить фото", blob)
 
+    @unittest.skip("этап 6")
     def test_attachment_is_copied(self) -> None:
         source = (ADDON / "chat_view.py").read_text(encoding="utf-8")
         start = source.index("def attach_images")
@@ -157,6 +160,7 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("chat_photos", stored.as_posix())
         self.assertTrue(stored.is_file())
 
+    @unittest.skip("этап 6")
     def test_big_tool_image_is_not_attached(self) -> None:
         big = Path(self.tmp.name) / "viewport_big.png"
         big.write_bytes(b"x" * 4_000_001)
@@ -165,6 +169,7 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("слишком большой", output)
         self.assertNotIn("base64", output)
 
+    @unittest.skip("этап 6")
     def test_failed_send_does_not_duplicate_message(self) -> None:
         scene = _Scene()
         scene.dwgreader_chat_draft = "привет"
@@ -195,6 +200,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(scene.dwgreader_chat_draft, "привет")
         self.assertFalse(scene_chat.job_busy())
 
+    @unittest.skip("этап 6")
     def test_foreign_block_is_not_silently_erased(self) -> None:
         class _Line:
             def __init__(self, body: str) -> None:
@@ -219,6 +225,7 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(block.cleared)
         self.assertEqual(block.lines[0].body, "чужой текст")
 
+    @unittest.skip("этап 6")
     def test_draft_survives_cancelled_send(self) -> None:
         scene = _Scene()
         scene.dwgreader_chat_draft = "черновик"

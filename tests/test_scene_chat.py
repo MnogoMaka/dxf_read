@@ -762,7 +762,7 @@ class ChatHistoryTests(unittest.TestCase):
         ])
         loaded = scene_chat.load_chat(scene.dwgreader_chat_id)
         assert loaded is not None
-        self.assertEqual(loaded[1]["text"], "Поставь лавки вдоль дорожки и добавь деревья у площадки")
+        self.assertEqual(loaded[0]["text"], "Поставь лавки вдоль дорожки и добавь деревья у площадки")
         title = scene_chat.list_chats()[0]["title"]
         self.assertTrue(title.startswith("Поставь лавки вдоль дорожки"))
         self.assertNotIn("Второе", title)
@@ -874,6 +874,9 @@ class JobBindingTests(unittest.TestCase):
         scene_chat._JOB["done"] = False
 
     def test_reply_stays_on_the_scene_that_sent_it(self) -> None:
+        self.scene_a.dwgreader_chat_log = json.dumps(
+            [{"role": "user", "text": "вопрос"}], ensure_ascii=False,
+        )
         job_id = scene_chat.begin_job(self.scene_a)
         self.scene_a.dwgreader_chat_busy = True
         self.scene_a.name = "Renamed"
@@ -925,6 +928,9 @@ class JobBindingTests(unittest.TestCase):
         scene_chat.release_job(second)
 
     def test_stop_marks_the_job_scene_and_a_network_error_clears_busy(self) -> None:
+        self.scene_a.dwgreader_chat_log = json.dumps(
+            [{"role": "user", "text": "вопрос"}], ensure_ascii=False,
+        )
         job_id = scene_chat.begin_job(self.scene_a)
         self.scene_a.dwgreader_chat_busy = True
         self.bpy.context.scene = self.scene_b
