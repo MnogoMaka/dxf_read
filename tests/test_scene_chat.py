@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import base64
 import sys
@@ -12,62 +11,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-ADDON = Path(__file__).resolve().parents[1] / "blender_addon" / "dwgreader_underlay"
-
-
-def _load_scene_chat():
-    bpy = types.ModuleType("bpy")
-    props = types.ModuleType("bpy.props")
-    props.BoolProperty = lambda **_kwargs: None
-    props.StringProperty = lambda **_kwargs: None
-    bpy_types = types.ModuleType("bpy.types")
-
-    class Operator:
-        pass
-
-    bpy_types.Operator = Operator
-    app = types.ModuleType("bpy.app")
-    app.timers = types.SimpleNamespace(is_registered=lambda _fn: False)
-    bpy.props = props
-    bpy.types = bpy_types
-    bpy.app = app
-    sys.modules["bpy"] = bpy
-    sys.modules["bpy.props"] = props
-    sys.modules["bpy.types"] = bpy_types
-    sys.modules["bpy.app"] = app
-
-    package = types.ModuleType("dwgreader_underlay")
-    package.__path__ = [str(ADDON)]
-    package.__package__ = "dwgreader_underlay"
-    sys.modules["dwgreader_underlay"] = package
-
-    def load(name: str):
-        spec = importlib.util.spec_from_file_location(
-            f"dwgreader_underlay.{name}",
-            ADDON / f"{name}.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        module.__package__ = "dwgreader_underlay"
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-
-    load("chatgpt_auth")
-    load("mcp_bridge")
-    load("scene_changes")
-    return load("scene_chat")
+from chat_harness import ADDON, load_scene_chat, sse
 
 
-scene_chat = _load_scene_chat()
+scene_chat = load_scene_chat()
 
 
 def _sse(output: list) -> bytes:
-    payload = json.dumps(
+    """Прежний помощник: одно событие response.completed с тем же телом."""
+    return sse(
+        "response.completed",
         {"type": "response.completed", "response": {"output": output}},
-        ensure_ascii=False,
     )
-    return f"event: response.completed\ndata: {payload}\n\n".encode("utf-8")
 
 
 class LoopTests(unittest.TestCase):

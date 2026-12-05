@@ -1,0 +1,163 @@
+"""Отмена, сокет MCP и сторож задания. Разблокировать на этапе 2."""
+
+from __future__ import annotations
+
+import socket
+import sys
+import threading
+import time
+import types
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from chat_harness import load_scene_chat
+
+
+scene_chat = load_scene_chat()
+
+
+class _Scene:
+    def __init__(self) -> None:
+        self._props: dict = {}
+        self.dwgreader_chat_log = "[]"
+        self.dwgreader_chat_id = "chat-stall"
+        self.dwgreader_chat_busy = False
+        self.dwgreader_status = ""
+        self.dwgreader_chat_draft = ""
+        self.objects = []
+        self.session_uid = 1
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+    def __setitem__(self, key, value) -> None:
+        self._props[key] = value
+
+    def keys(self):
+        return self._props.keys()
+
+
+def _bind(scene: _Scene) -> None:
+    scene_chat.bpy.data = types.SimpleNamespace(scenes=[scene], filepath="one.blend", objects=[])
+    scene_chat.bpy.context = types.SimpleNamespace(
+        scene=scene,
+        window_manager=types.SimpleNamespace(windows=[]),
+    )
+
+
+@unittest.skip("этап 2")
+class CancelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scene_chat._CANCEL.clear()
+        scene_chat.release_job(int(scene_chat._JOB.get("id") or 0))
+        scene_chat._JOB["active"] = False
+        scene_chat._JOB["done"] = False
+
+    def tearDown(self) -> None:
+        scene_chat._CANCEL.clear()
+        scene_chat._JOB["active"] = False
+
+    def test_retry_wait_returns_false_on_cancel(self) -> None:
+        scene_chat._CANCEL.set()
+        with patch.object(scene_chat.time, "sleep") as slept:
+            result = scene_chat._retry_wait(0)
+        self.assertFalse(result)
+        slept.assert_not_called()
+
+    def test_stream_request_aborts_on_cancel(self) -> None:
+        hold = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                hold.wait(8)
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        scene_chat.RESPONSES_URL = f"http://127.0.0.1:{server.server_address[1]}/v1/responses"
+        previous = scene_chat.READ_TIMEOUT
+        scene_chat.READ_TIMEOUT = 8.0
+        threading.Timer(0.2, scene_chat._CANCEL.set).start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(scene_chat.ChatError) as caught:
+                scene_chat.complete_turn("token", "gpt-test", [], "жди")
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(caught.exception.code, "cancelled")
+        finally:
+            scene_chat.READ_TIMEOUT = previous
+            hold.set()
+            scene_chat._CANCEL.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_mcp_socket_closes_on_cancel(self) -> None:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def accept_and_hold() -> None:
+            try:
+                conn, _addr = server.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                time.sleep(30)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=accept_and_hold, daemon=True)
+        thread.start()
+        cancel = threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(scene_chat.BridgeError) as caught:
+                scene_chat.send_command(
+                    "ping", {}, host="127.0.0.1", port=port, timeout=30, cancel=cancel,
+                )
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(str(caught.exception), "Отменено")
+        finally:
+            cancel.set()
+            server.close()
+            thread.join(timeout=2)
+
+    def test_job_is_abandoned_after_stall(self) -> None:
+        scene = _Scene()
+        _bind(scene)
+        job_id = scene_chat.begin_job(scene)
+        scene.dwgreader_chat_busy = True
+        scene_chat._JOB["beat"] = 0.0
+        with patch.object(scene_chat.time, "monotonic", return_value=10_000.0):
+            self.assertIsNone(scene_chat._finish_timer())
+        self.assertFalse(scene.dwgreader_chat_busy)
+        self.assertFalse(scene_chat._JOB["active"])
+        self.assertIn("зависло", scene.dwgreader_status)
+        self.assertIn("зависло", scene.dwgreader_chat_log)
+        scene_chat.store_job(job_id, error="", text="поздно", image="", tools=[], entries=[])
+        self.assertNotEqual(scene_chat._JOB.get("text"), "поздно")
+        self.assertFalse(scene_chat._JOB.get("done"))
+
+
+if __name__ == "__main__":
+    unittest.main()
