@@ -2187,27 +2187,30 @@ class BlenderMCPServer:
             if not filepath:
                 return {"error": "No filepath provided"}
 
-            area = region = space = None
-            for a in bpy.context.screen.areas:
-                if a.type == 'VIEW_3D':
-                    area = a
-                    space = a.spaces.active
-                    region = next((r for r in a.regions if r.type == 'WINDOW'), None)
-                    break
-
-            if not area or region is None or space is None:
-                return {"error": "No 3D viewport found"}
+            scene = bpy.context.scene
+            found = _viewport_for_scene(scene)
+            if found is None:
+                return {
+                    "error": "no_viewport",
+                    "message": "Нет окна с 3D-видом этой сцены. Откройте сцену в основном окне.",
+                }
+            area, region, space, window = found
 
             method = "offscreen"
             view = None
             # Which file and scene this shows, so the app can label it and a
             # click on it isn't cast into a different one.
-            origin = {"file": bpy.data.filepath, "scene": bpy.context.scene.name}
+            origin = {
+                "file": bpy.data.filepath,
+                "scene": scene.name,
+                "window": window.as_pointer(),
+            }
             try:
                 import gpu
                 import numpy as np
 
                 r3d = space.region_3d
+                view_layer = getattr(window, "view_layer", None) or bpy.context.view_layer
                 src_w, src_h = region.width, region.height
                 if max(src_w, src_h) > max_size:
                     s = max_size / max(src_w, src_h)
@@ -2218,7 +2221,7 @@ class BlenderMCPServer:
                 offscreen = gpu.types.GPUOffScreen(width, height)
                 try:
                     offscreen.draw_view3d(
-                        bpy.context.scene, bpy.context.view_layer, space, region,
+                        scene, view_layer, space, region,
                         r3d.view_matrix, r3d.window_matrix, do_color_management=True,
                     )
                     buf = offscreen.texture_color.read()
@@ -2248,7 +2251,7 @@ class BlenderMCPServer:
                 print(f"[BlenderMCP] offscreen capture failed ({offscreen_err}); "
                       "falling back to window grab", flush=True)
                 method = "window_grab"
-                with bpy.context.temp_override(area=area):
+                with bpy.context.temp_override(window=window, area=area):
                     bpy.ops.screen.screenshot_area(filepath=filepath)
                 img = bpy.data.images.load(filepath)
                 width, height = img.size
@@ -6839,6 +6842,38 @@ def dwg_pick_window(scene_key, scenes, windows, scene_uid=0):
     if window is None:
         return None, None, "Сцена задания не открыта ни в одном окне. Откройте её и повторите."
     return scene, window, ""
+
+
+def _viewport_for_scene(scene):
+    """(area, region, space, window) первого VIEW_3D, который показывает scene."""
+    def find(window):
+        screen = getattr(window, "screen", None)
+        if screen is None:
+            return None
+        for area in getattr(screen, "areas", []) or []:
+            if getattr(area, "type", None) != "VIEW_3D":
+                continue
+            space = getattr(area.spaces, "active", None)
+            region = next((item for item in area.regions if getattr(item, "type", None) == "WINDOW"), None)
+            if space is None or region is None:
+                continue
+            return area, region, space, window
+        return None
+
+    context = getattr(bpy, "context", None)
+    current = getattr(context, "window", None)
+    if current is not None and getattr(context, "scene", None) == scene:
+        found = find(current)
+        if found is not None:
+            return found
+    manager = getattr(context, "window_manager", None)
+    for window in list(getattr(manager, "windows", []) or []):
+        if getattr(window, "scene", None) != scene:
+            continue
+        found = find(window)
+        if found is not None:
+            return found
+    return None
 
 
 def _window_is_chat(window) -> bool:

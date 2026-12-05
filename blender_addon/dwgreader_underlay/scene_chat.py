@@ -1368,9 +1368,12 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
             folder.mkdir(exist_ok=True)
             path = folder / f"viewport_{int(time.time() * 1000)}.png"
             size = max(512, min(2048, int(args.get("max_size") or 1400)))
-            _mcp("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
-            if not path.is_file():
-                return "Снимок не записан", None
+            result = _mcp("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
+            if isinstance(result, dict) and result.get("error"):
+                return f"Снимок не получен: {result.get('message') or result['error']}", None
+            note = str(result.get("message") or "") if isinstance(result, dict) else ""
+            if not path.is_file() or path.stat().st_size < 100:
+                return "Снимок не записан: " + (note or "MCP не вернул файл"), None
             return "Снимок вьюпорта снят.", str(path)
         return _present(_mcp(spec["socket"], guarded(_socket_params(spec, args))))
     except BridgeError as error:

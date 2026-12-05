@@ -74,7 +74,7 @@ class LoopTests(unittest.TestCase):
             params = params or {}
             seen_socket.append((command_type, dict(params)))
             if command_type == "get_viewport_screenshot":
-                Path(params["filepath"]).write_bytes(b"\x89PNG")
+                Path(params["filepath"]).write_bytes(b"\x89PNG" + b"\x00" * 120)
             return {"ok": True}
 
         scene_chat.RESPONSES_URL = f"http://127.0.0.1:{server.server_address[1]}/v1/responses"
@@ -626,7 +626,7 @@ class SpareApiTests(unittest.TestCase):
             params = params or {}
             seen_socket.append((command_type, dict(params)))
             if command_type == "get_viewport_screenshot":
-                Path(params["filepath"]).write_bytes(b"\x89PNG")
+                Path(params["filepath"]).write_bytes(b"\x89PNG" + b"\x00" * 120)
             return {"ok": True}
 
         previous = scene_chat.send_command
