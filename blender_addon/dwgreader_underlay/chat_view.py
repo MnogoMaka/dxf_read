@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import shutil
 import re
 import struct
 import sys
@@ -23,6 +25,8 @@ import gpu
 from bpy.props import CollectionProperty, StringProperty
 from bpy.types import Operator
 from gpu_extras.batch import batch_for_shader
+
+from . import chatgpt_auth
 
 
 BG = (0x18 / 255, 0x18 / 255, 0x18 / 255, 1.0)
@@ -97,6 +101,8 @@ _UI = {
     "open": set(),
     "field": None,
     "photos": [],
+    "photo_names": {},
+    "photos_scene": "",
     "caret_at": 0.0,
     "changes_open": set(),
     "history": False,
@@ -952,6 +958,8 @@ def _clear_log(context) -> None:
     _UI["undo"] = []
     _UI["undo_mark"] = None
     _UI["photos"] = []
+    _UI["photo_names"] = {}
+    _UI["photos_scene"] = ""
     _show_thread(context)
 
 
@@ -1963,7 +1971,17 @@ def _apply_changes(context, checkpoint: str, mode: str) -> None:
     _FRAME["key"] = None
 
 
+def _scene_mark(scene) -> str:
+    return str(getattr(scene, "session_uid", "") or "")
+
+
 def _send(context) -> None:
+    mark = _scene_mark(context.scene)
+    bound = str(_UI.get("photos_scene") or "")
+    if bound and mark and bound != mark:
+        _UI["photos"] = []
+        _UI["photo_names"] = {}
+        _UI["photos_scene"] = mark
     text = "\n".join(_UI["lines"]).strip()
     photos = [path for path in (_UI.get("photos") or []) if os.path.isfile(path)]
     if (not text and not photos) or context.scene.dwgreader_chat_busy:
@@ -1985,6 +2003,8 @@ def _send(context) -> None:
     _UI["undo"] = []
     _UI["undo_mark"] = None
     _UI["photos"] = []
+    _UI["photo_names"] = {}
+    _UI["photos_scene"] = ""
     _UI["stick"] = True
     _UI["scroll"] = 0.0
 
@@ -2143,7 +2163,10 @@ class DWGREADER_OT_chat_view(bpy.types.Operator):
                     index = -1
                 photos = _UI.get("photos") or []
                 if 0 <= index < len(photos):
-                    del photos[index]
+                    removed = photos.pop(index)
+                    names = _UI.get("photo_names")
+                    if isinstance(names, dict):
+                        names.pop(removed, None)
             if hover == "history":
                 opening = not bool(_UI.get("history"))
                 if opening:
@@ -2360,13 +2383,84 @@ def _dropped_image(handle) -> str | None:
 
 
 def attach_images(paths) -> None:
+    """Копирует фото в каталог чата. Сжатие только здесь, в главном потоке."""
     photos = _UI.setdefault("photos", [])
+    names = _UI.setdefault("photo_names", {})
+    if not isinstance(names, dict):
+        names = {}
+        _UI["photo_names"] = names
+    mark = ""
+    try:
+        mark = str(getattr(getattr(getattr(bpy, "context", None), "scene", None), "session_uid", "") or "")
+    except Exception:
+        mark = ""
+    bound = str(_UI.get("photos_scene") or "")
+    if bound and mark and bound != mark:
+        photos.clear()
+        names.clear()
+    if mark:
+        _UI["photos_scene"] = mark
+    try:
+        folder = Path(chatgpt_auth.storage_dir()) / "chat_photos"
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+
+    def shrink(source: Path, target: Path) -> bool:
+        images = getattr(getattr(bpy, "data", None), "images", None)
+        if images is None or not hasattr(images, "load"):
+            return False
+        image = None
+        try:
+            image = images.load(str(source), check_existing=False)
+            image.filepath_raw = str(target)
+            image.file_format = "PNG"
+            for _step in range(6):
+                width, height = image.size
+                image.scale(max(1, int(int(width) * 0.7)), max(1, int(int(height) * 0.7)))
+                image.save()
+                if target.is_file() and target.stat().st_size <= 3_500_000:
+                    return True
+            return target.is_file() and target.stat().st_size <= 3_500_000
+        except Exception:
+            return False
+        finally:
+            if image is not None:
+                try:
+                    images.remove(image)
+                except Exception:
+                    pass
+
     for raw in paths:
+        if len(photos) >= 6:
+            break
         path = os.path.abspath(str(raw))
-        if os.path.splitext(path)[1].lower() not in _IMAGE_EXT or not os.path.isfile(path):
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in _IMAGE_EXT or not os.path.isfile(path):
             continue
-        if path not in photos and len(photos) < 6:
-            photos.append(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if size <= 0 or size > 20 * 1024 * 1024:
+            continue
+        digest = hashlib.sha1(f"{path}{size}".encode("utf-8")).hexdigest()
+        target = folder / f"{digest}{ext}"
+        try:
+            if not target.is_file():
+                shutil.copy2(path, target)
+        except OSError:
+            continue
+        stored = target
+        if stored.stat().st_size > 3_500_000:
+            png = folder / f"{digest}.png"
+            if not shrink(stored, png):
+                continue
+            stored = png
+        kept = str(stored)
+        if kept not in photos:
+            photos.append(kept)
+            names[kept] = os.path.basename(path)
     _UI["caret_at"] = time.monotonic()
 
 

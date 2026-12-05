@@ -98,7 +98,7 @@ class LoopTests(unittest.TestCase):
         names = [item[0] for item in seen_socket]
         self.assertEqual(names, ["get_object_info", "get_viewport_screenshot"])
         self.assertEqual(seen_socket[0][1]["name"], "Газон")
-        self.assertEqual(seen_socket[1][1]["max_size"], 1400)
+        self.assertEqual(seen_socket[1][1]["max_size"], 1024)
         blob = json.dumps(seen_http[1], ensure_ascii=False)
         self.assertIn("function_call_output", blob)
         self.assertIn("data:image/png;base64,", blob)

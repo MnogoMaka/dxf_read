@@ -1094,7 +1094,15 @@ def _take_outgoing() -> list[str]:
     return paths
 
 
+_PHOTO_MISSING = "Не удалось приложить фото: файл не найден."
+
+
 def _data_url(path: str) -> str:
+    """Читает уже готовый файл. bpy здесь нет: функцию вызывает поток ответа.
+
+    Старые журналы с фото больше 3,5 МБ уходят как есть, без сжатия. Если сервер
+    отвергнет картинку, повтор делает _ask. Это осознанное ограничение.
+    """
     file = Path(path)
     if not file.is_file():
         return ""
@@ -1109,49 +1117,39 @@ def _data_url(path: str) -> str:
     if mime is None:
         return ""
     blob = file.read_bytes()
-    if len(blob) > 3_500_000:
-        shrunk = _shrink_for_chat(file)
-        if shrunk:
-            blob = shrunk
-            mime = "image/png"
     return f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"
 
 
-def _shrink_for_chat(file: Path) -> bytes | None:
-    images = getattr(getattr(bpy, "data", None), "images", None)
-    if images is None or not hasattr(images, "load"):
-        return None
-    image = None
-    try:
-        image = images.load(str(file), check_existing=False)
-        width, height = image.size
-        scale = min(1.0, 1600 / max(int(width), int(height), 1))
-        if scale < 1.0:
-            image.scale(max(1, int(width * scale)), max(1, int(height * scale)))
-        folder = Path(tempfile.gettempdir()) / "dwgreader_chat"
-        folder.mkdir(exist_ok=True)
-        target = folder / f"chat_{int(time.time() * 1000)}.png"
-        image.filepath_raw = str(target)
-        image.file_format = "PNG"
-        image.save()
-        return target.read_bytes() if target.is_file() else None
-    except Exception:
-        return None
-    finally:
-        if image is not None:
-            try:
-                images.remove(image)
-            except Exception:
-                pass
+def _attached_urls(images: list | None) -> tuple[str, list[str]]:
+    """Подпись и ссылки. Пропавший файл упоминается один раз на сообщение."""
+    missing = False
+    urls: list[str] = []
+    for path in images or []:
+        raw = str(path or "")
+        if not raw:
+            continue
+        if not Path(raw).is_file():
+            missing = True
+            continue
+        url = _data_url(raw)
+        if url:
+            urls.append(url)
+    return (_PHOTO_MISSING if missing else ""), urls
 
 
 def user_parts(text: str, images: list | None = None) -> list:
     """Текст и фото пользователя для Responses. Картинка уходит только в запрос."""
-    parts: list[dict] = [{"type": "input_text", "text": (text or "").strip() or "Смотри приложенное фото."}]
-    for path in images or []:
-        url = _data_url(str(path))
-        if url:
-            parts.append({"type": "input_image", "image_url": url})
+    note, urls = _attached_urls(images)
+    caption = (text or "").strip()
+    if not caption and urls:
+        caption = "Смотри приложенное фото."
+    if note:
+        caption = f"{caption}\n{note}".strip()
+    if not caption:
+        caption = note or "Смотри приложенное фото."
+    parts: list[dict] = [{"type": "input_text", "text": caption}]
+    for url in urls:
+        parts.append({"type": "input_image", "image_url": url})
     return parts
 
 
@@ -1207,11 +1205,11 @@ def parse_tool_args(name: str, raw) -> tuple[dict, str]:
 
 def _look_size(raw) -> int:
     if raw is None or raw == "":
-        return 1400
+        return 1024
     try:
         size = int(raw)
     except (TypeError, ValueError):
-        return 1400
+        return 1024
     return max(256, min(4096, size))
 
 
@@ -1712,13 +1710,15 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
             folder = Path(tempfile.gettempdir()) / "dwgreader_chat"
             folder.mkdir(exist_ok=True)
             path = folder / f"viewport_{int(time.time() * 1000)}.png"
-            size = max(512, min(2048, int(args.get("max_size") or 1400)))
+            size = max(512, min(2048, int(args.get("max_size") or 1024)))
             result = _mcp("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
             if isinstance(result, dict) and result.get("error"):
                 return f"Снимок не получен: {result.get('message') or result['error']}", None
             note = str(result.get("message") or "") if isinstance(result, dict) else ""
             if not path.is_file() or path.stat().st_size < 100:
                 return "Снимок не записан: " + (note or "MCP не вернул файл"), None
+            if path.stat().st_size >= 3_500_000:
+                return "Снимок не приложен: файл больше 3,5 МБ", None
             return "Снимок вьюпорта снят.", str(path)
         return _present(_mcp(spec["socket"], guarded(_socket_params(spec, args))))
     except BridgeError as error:
@@ -1855,9 +1855,14 @@ def _replay_item(item: dict) -> dict | None:
     return None
 
 
+MAX_TOOL_IMAGE_BYTES = 4_000_000
+
+
 def _tool_output(text: str, image_path: str) -> str | list:
     if not image_path or not Path(image_path).is_file():
         return text
+    if Path(image_path).stat().st_size > MAX_TOOL_IMAGE_BYTES:
+        return "[снимок не приложен: слишком большой файл]"
     encoded = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
     return [
         {"type": "input_text", "text": text or "Снимок вьюпорта."},
@@ -1948,12 +1953,17 @@ def _urlopen(request: urllib.request.Request, timeout: float):
 
 
 def _completion_user_content(text: str, images: list | None):
-    caption = (text or "").strip() or "Смотри приложенное фото."
+    note, urls = _attached_urls(images)
+    caption = (text or "").strip()
+    if not caption and urls:
+        caption = "Смотри приложенное фото."
+    if note:
+        caption = f"{caption}\n{note}".strip()
+    if not caption:
+        caption = note or "Смотри приложенное фото."
     parts: list[dict] = [{"type": "text", "text": caption}]
-    for path in images or []:
-        url = _data_url(str(path))
-        if url:
-            parts.append({"type": "image_url", "image_url": {"url": url}})
+    for url in urls:
+        parts.append({"type": "image_url", "image_url": {"url": url}})
     if len(parts) == 1:
         return caption
     return parts
@@ -2530,6 +2540,16 @@ def _remember_current(scene) -> None:
         pass
 
 
+def _drop_pending_photos() -> None:
+    try:
+        from . import chat_view
+    except Exception:
+        return
+    chat_view._UI["photos"] = []
+    chat_view._UI["photo_names"] = {}
+    chat_view._UI["photos_scene"] = ""
+
+
 def begin_chat(scene) -> None:
     """Закрепляет текущий чат и открывает пустой. Пустая запись в файл не попадает."""
     if getattr(scene, "dwgreader_chat_busy", False):
@@ -2537,6 +2557,7 @@ def begin_chat(scene) -> None:
     _remember_current(scene)
     scene.dwgreader_chat_log = "[]"
     scene.dwgreader_chat_id = uuid.uuid4().hex
+    _drop_pending_photos()
 
 
 def use_chat(scene, chat_id: str) -> bool:
@@ -2551,6 +2572,7 @@ def use_chat(scene, chat_id: str) -> bool:
     _remember_current(scene)
     scene.dwgreader_chat_log = json.dumps(trim_items(items), ensure_ascii=False)
     scene.dwgreader_chat_id = chat_id
+    _drop_pending_photos()
     return True
 
 
@@ -3079,9 +3101,26 @@ CLASSES = (
 )
 
 
+def _purge_old_shots() -> None:
+    """Свои временные снимки старше недели. Чужие файлы в папке не трогает."""
+    folder = Path(tempfile.gettempdir()) / "dwgreader_chat"
+    if not folder.is_dir():
+        return
+    cutoff = time.time() - 7 * 24 * 3600
+    for path in folder.glob("*.png"):
+        if not path.name.startswith(("viewport_", "preview_", "paste_", "chat_")):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            continue
+
+
 def register() -> None:
     from . import chat_view
 
+    _purge_old_shots()
     chat_view.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)

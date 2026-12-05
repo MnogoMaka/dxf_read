@@ -132,14 +132,12 @@ class HistoryTests(unittest.TestCase):
         self.assertIsNone(scene_chat._REPLAY.get("старое", [], seq="old"))
         self.assertEqual(scene_chat._REPLAY.get("новое", [], seq="new")[0], "y" * 800)
 
-    @unittest.skip("этап 6")
     def test_missing_photo_is_reported(self) -> None:
         missing = str(Path(self.tmp.name) / "gone.png")
         parts = scene_chat.user_parts("смотри", [missing])
         blob = json.dumps(parts, ensure_ascii=False)
         self.assertIn("Не удалось приложить фото", blob)
 
-    @unittest.skip("этап 6")
     def test_attachment_is_copied(self) -> None:
         source = (ADDON / "chat_view.py").read_text(encoding="utf-8")
         start = source.index("def attach_images")
@@ -166,7 +164,6 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("chat_photos", stored.as_posix())
         self.assertTrue(stored.is_file())
 
-    @unittest.skip("этап 6")
     def test_big_tool_image_is_not_attached(self) -> None:
         big = Path(self.tmp.name) / "viewport_big.png"
         big.write_bytes(b"x" * 4_000_001)
