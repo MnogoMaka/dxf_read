@@ -90,7 +90,6 @@ class ToolArgTests(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(self.seen, [])
 
-    @unittest.skip("этап 1.4")
     def test_large_dict_is_valid_json(self) -> None:
         text = scene_chat._as_text({"value": "x" * 20000})
         try:
@@ -101,7 +100,6 @@ class ToolArgTests(unittest.TestCase):
         self.assertGreater(parsed["length"], 8000)
         self.assertIsInstance(parsed["preview"], str)
 
-    @unittest.skip("этап 1.4")
     def test_large_string_has_marker(self) -> None:
         text = scene_chat._as_text("a" * 9000)
         self.assertIn("обрезано", text)

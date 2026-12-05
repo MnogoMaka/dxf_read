@@ -30,6 +30,7 @@ MAX_TOOL_FAILURES = 4
 MAX_SAME_FAILURE = 2
 MAX_MESSAGES = 30
 MAX_CHATS = 40
+TOOL_TEXT_LIMIT = 8000
 _JOB: dict = {
     "id": 0,
     "active": False,
@@ -775,14 +776,29 @@ def _message_text(output: list) -> str:
     return "\n".join(part for part in parts if part).strip()
 
 
-def _as_text(result) -> str:
+def _render_tool_value(result) -> str:
     if isinstance(result, str):
-        text = result
-    elif isinstance(result, dict) and set(result) == {"result"}:
-        text = str(result.get("result") or "")
-    else:
-        text = json.dumps(result, ensure_ascii=False)
-    return text[:8000]
+        return result
+    if isinstance(result, dict) and set(result) == {"result"}:
+        return str(result.get("result") or "")
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _as_text(result, limit: int = TOOL_TEXT_LIMIT) -> str:
+    structured = isinstance(result, (dict, list)) and not (
+        isinstance(result, dict) and set(result) == {"result"}
+    )
+    text = _render_tool_value(result)
+    if len(text) <= limit:
+        return text
+    if structured:
+        return json.dumps({
+            "truncated": True,
+            "length": len(text),
+            "preview": text[:7800],
+        }, ensure_ascii=False)
+    hidden = len(text) - limit
+    return text[: max(0, limit - 40)] + f"… [обрезано {hidden} символов]"
 
 
 def set_outgoing_images(paths: list[str] | None) -> None:
@@ -1186,14 +1202,14 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
         return f"Неизвестный инструмент {name}", None
     try:
         if name == "get_scene_info":
-            summary = _as_text(send_command("get_scene_info", guarded()))
+            summary = _render_tool_value(send_command("get_scene_info", guarded()))
             try:
-                picked = _as_text(send_command("execute_code", guarded({"code": _SELECTION_CODE})))
+                picked = _render_tool_value(send_command("execute_code", guarded({"code": _SELECTION_CODE})))
             except BridgeError as error:
                 if "не запущен" in str(error) or "закрыто" in str(error):
                     raise
                 picked = f"Выделение не прочитано: {error}"
-            return f"{summary}\n{picked}", None
+            return _as_text(f"{summary}\n{picked}"), None
         if name == "look":
             folder = Path(tempfile.gettempdir()) / "dwgreader_chat"
             folder.mkdir(exist_ok=True)
