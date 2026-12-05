@@ -1718,28 +1718,8 @@ class BlenderMCPServer:
         try:
             print("Getting scene info...")
             # Simplify the scene info to reduce data size
-            scene_info = {
-                "name": bpy.context.scene.name,
-                "object_count": len(bpy.context.scene.objects),
-                "objects": [],
-                "materials_count": len(bpy.data.materials),
-            }
-
-            # Collect minimal object information (limit to first 10 objects)
-            for i, obj in enumerate(bpy.context.scene.objects):
-                if i >= 10:  # Reduced from 20 to 10
-                    break
-
-                obj_info = {
-                    "name": obj.name,
-                    "type": obj.type,
-                    # Only include basic location data
-                    "location": [round(float(obj.location.x), 2),
-                                round(float(obj.location.y), 2),
-                                round(float(obj.location.z), 2)],
-                }
-                scene_info["objects"].append(obj_info)
-
+            scene = bpy.context.scene
+            scene_info = scene_info_payload(scene.name, scene.objects)
             print(f"Scene info collected: {len(scene_info['objects'])} objects")
             return scene_info
         except Exception as e:
@@ -6813,6 +6793,49 @@ def _dwg_command_allowed(guard):
         return bool(chat.command_allowed(guard.get("job_id"), guard.get("issued_at")))
     except Exception:
         return True
+
+
+def scene_info_payload(name, objects) -> dict:
+    """Сводка сцены для чата. Материалы — только слоты объектов этой сцены."""
+    items = list(objects or [])
+    seen = set()
+    listed = []
+    for index, obj in enumerate(items):
+        for slot in list(getattr(obj, "material_slots", []) or []):
+            material = getattr(slot, "material", None)
+            if material is None:
+                continue
+            pointer = getattr(material, "as_pointer", None)
+            try:
+                ident = pointer() if callable(pointer) else id(material)
+            except Exception:
+                ident = id(material)
+            seen.add(ident)
+        if index >= 10:
+            continue
+        location = getattr(obj, "location", None)
+        try:
+            point = [
+                round(float(location.x), 2),
+                round(float(location.y), 2),
+                round(float(location.z), 2),
+            ]
+        except Exception:
+            point = [0.0, 0.0, 0.0]
+        listed.append({
+            "name": str(getattr(obj, "name", "") or ""),
+            "type": str(getattr(obj, "type", "") or ""),
+            "location": point,
+        })
+    count = len(items)
+    return {
+        "name": str(name or ""),
+        "object_count": count,
+        "shown": 10,
+        "truncated": count > 10,
+        "objects": listed,
+        "materials_count": len(seen),
+    }
 
 
 def dwg_pick_window(scene_key, scenes, windows, scene_uid=0):

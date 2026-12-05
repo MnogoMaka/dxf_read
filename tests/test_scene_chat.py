@@ -1033,11 +1033,12 @@ class SceneInfoTests(unittest.TestCase):
         def fake(command, params=None, **_kwargs):
             if command == "execute_code":
                 raise scene_chat.BridgeError("Соединение с MCP закрыто")
-            return {"objects": 1}
+            return {"objects": 1, "object_count": 12, "shown": 10, "truncated": True}
 
         scene_chat.send_command = fake
         text, image = scene_chat._dispatch_tool("get_scene_info", {})
         self.assertIn("objects", text)
+        self.assertIn("Показаны первые 10 из 12", text)
         self.assertIn("Выделение не прочитано", text)
         self.assertIn("закрыто", text)
         self.assertIsNone(image)

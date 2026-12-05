@@ -1713,6 +1713,10 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
             if isinstance(summary_raw, dict) and summary_raw.get("error"):
                 return str(summary_raw.get("message") or summary_raw["error"]), None
             summary = _render_tool_value(summary_raw)
+            if isinstance(summary_raw, dict) and summary_raw.get("truncated"):
+                total = int(summary_raw.get("object_count") or 0)
+                shown = int(summary_raw.get("shown") or 10)
+                summary = f"Показаны первые {shown} из {total}\n{summary}"
             try:
                 picked = _render_tool_value(_mcp("execute_code", guarded({"code": _SELECTION_CODE})))
             except BridgeError as error:

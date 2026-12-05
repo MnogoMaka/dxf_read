@@ -33,6 +33,72 @@ def load_pick():
     return namespace["dwg_pick_window"]
 
 
+def load_scene_info():
+    source = ADDON.read_text(encoding="utf-8")
+    marker = "def scene_info_payload"
+    start = source.index(marker)
+    rest = source[start + 1:]
+    nxt = rest.find("\ndef ")
+    end = start + 1 + nxt if nxt != -1 else len(source)
+    namespace: dict = {}
+    exec(source[start:end], namespace)
+    return namespace["scene_info_payload"]
+
+
+class _Point:
+    def __init__(self, x: float, y: float = 0.0, z: float = 0.0) -> None:
+        self.x = x
+        self.y = y
+        self.z = z
+
+
+class _Material:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def as_pointer(self) -> int:
+        return id(self)
+
+
+class _Slot:
+    def __init__(self, material) -> None:
+        self.material = material
+
+
+class _Obj:
+    def __init__(self, name: str, material=None) -> None:
+        self.name = name
+        self.type = "MESH"
+        self.location = _Point(len(name), 0.0, 0.0)
+        self.material_slots = [] if material is None else [_Slot(material)]
+
+
+class SceneInfoPayloadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.payload = load_scene_info()
+
+    def test_lists_ten_and_counts_scene_materials(self) -> None:
+        shared = _Material("Штукатурка")
+        other = _Material("Стекло")
+        objects = [_Obj(f"O{index}", shared if index < 3 else other) for index in range(12)]
+        objects.append(_Obj("Пустой"))
+        info = self.payload("Двор", objects)
+        self.assertEqual(info["name"], "Двор")
+        self.assertEqual(info["object_count"], 13)
+        self.assertEqual(info["shown"], 10)
+        self.assertTrue(info["truncated"])
+        self.assertEqual(len(info["objects"]), 10)
+        self.assertEqual(info["objects"][0]["name"], "O0")
+        self.assertEqual(info["materials_count"], 2)
+
+    def test_short_scene_is_not_truncated(self) -> None:
+        info = self.payload("Пусто", [_Obj("Куб", _Material("Бетон"))])
+        self.assertFalse(info["truncated"])
+        self.assertEqual(info["object_count"], 1)
+        self.assertEqual(len(info["objects"]), 1)
+        self.assertEqual(info["materials_count"], 1)
+
+
 class WindowPickTests(unittest.TestCase):
     def setUp(self) -> None:
         self.pick = load_pick()
