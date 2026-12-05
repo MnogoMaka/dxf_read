@@ -2648,24 +2648,33 @@ def _bubble(layout, title: str, icon: str, text: str, image: str = "", summary: 
         _show_image(card, image)
 
 
-def _draft_block():
-    block = bpy.data.texts.get(DRAFT_NAME)
-    if block is None:
-        block = bpy.data.texts.new(DRAFT_NAME)
-    block.use_fake_user = True
-    return block
-
-
 def _draft_value(scene) -> str:
+    """Свойство сцены важнее блока. Непустой блок один раз переносится в свойство."""
+    draft = str(getattr(scene, "dwgreader_chat_draft", "") or "").strip()
+    if draft:
+        return draft
     try:
         block = bpy.data.texts.get(DRAFT_NAME)
     except Exception:
-        block = None
-    if block is not None:
+        return ""
+    if block is None:
+        return ""
+    try:
         written = "\n".join(line.body for line in block.lines).strip()
-        if written:
-            return written
-    return str(getattr(scene, "dwgreader_chat_draft", "") or "").strip()
+    except Exception:
+        return ""
+    if not written:
+        return ""
+    scene.dwgreader_chat_draft = written
+    try:
+        scene.dwgreader_status = "Черновик перенесён из блока DWGREADER Chat"
+    except Exception:
+        pass
+    try:
+        block.clear()
+    except Exception:
+        pass
+    return written
 
 
 def _clear_draft(scene) -> None:
@@ -2937,33 +2946,50 @@ class DWGREADER_OT_chat_send(Operator):
             self.report({"WARNING"}, "Сервер MCP не запущен")
             return {"CANCELLED"}
         text = _draft_value(scene).strip()
-        images = [path for path in _take_outgoing() if path]
-        if not text and not images:
+        if not text and not any(_OUTGOING):
             return {"CANCELLED"}
+        previous_log = str(getattr(scene, "dwgreader_chat_log", "") or "[]")
+        previous_draft = str(getattr(scene, "dwgreader_chat_draft", "") or "")
+        images = [path for path in _take_outgoing() if path]
         history = load_log(scene)
         history.append({"role": "user", "text": text, "images": images})
-        save_log(scene, history)
-        _clear_draft(scene)
-        scene.dwgreader_status = "Запрос к ChatGPT…" if chatgpt else "Запрос к модели…"
-        scene_changes.arm(scene)
         job_id = begin_job(scene)
         if not job_id:
+            set_outgoing_images(images)
             scene.dwgreader_status = "Уже выполняется другой запрос"
             self.report({"WARNING"}, "Уже выполняется другой запрос")
             return {"CANCELLED"}
-        scene.dwgreader_chat_busy = True
-        _CANCEL.clear()
-        _LIVE["text"] = ""
-        _LIVE["tool"] = ""
-        _LIVE["tools"] = []
-        _LIVE["summary"] = ""
-        threading.Thread(
-            target=_worker,
-            args=(token, chosen_model(prefs), history[:-1], text, images, api, job_id),
-            daemon=True,
-        ).start()
-        if not bpy.app.timers.is_registered(_finish_timer):
-            bpy.app.timers.register(_finish_timer, first_interval=0.4)
+        try:
+            save_log(scene, history)
+            _clear_draft(scene)
+            scene.dwgreader_status = "Запрос к ChatGPT…" if chatgpt else "Запрос к модели…"
+            scene_changes.arm(scene)
+            scene.dwgreader_chat_busy = True
+            _CANCEL.clear()
+            _LIVE["text"] = ""
+            _LIVE["tool"] = ""
+            _LIVE["tools"] = []
+            _LIVE["summary"] = ""
+            threading.Thread(
+                target=_worker,
+                args=(token, chosen_model(prefs), history[:-1], text, images, api, job_id),
+                daemon=True,
+            ).start()
+            if not bpy.app.timers.is_registered(_finish_timer):
+                bpy.app.timers.register(_finish_timer, first_interval=0.4)
+        except Exception as error:
+            try:
+                scene.dwgreader_chat_log = previous_log
+            except Exception:
+                pass
+            scene.dwgreader_chat_draft = previous_draft
+            scene.dwgreader_chat_busy = False
+            release_job(job_id)
+            set_outgoing_images(images)
+            message = str(error) or "Отправка не началась"
+            scene.dwgreader_status = message[:180]
+            self.report({"WARNING"}, message[:180])
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -2978,20 +3004,6 @@ class DWGREADER_OT_chat_stop(Operator):
         scene = find_scene(str(_JOB.get("scene_key") or "")) or context.scene
         if scene is not None:
             scene.dwgreader_status = "Останавливаю ответ…"
-        return {"FINISHED"}
-
-
-class DWGREADER_OT_chat_line(Operator):
-    bl_idname = "dwgreader.chat_line"
-    bl_label = "Ещё строка"
-    bl_description = "Добавляет строку в сообщение"
-    bl_options = {"INTERNAL"}
-
-    def execute(self, context):
-        block = _draft_block()
-        last = block.lines[-1]
-        block.cursor_set(len(block.lines) - 1, character=len(last.body))
-        block.write("\n")
         return {"FINISHED"}
 
 
@@ -3095,7 +3107,6 @@ class DWGREADER_OT_chat_install(Operator):
 CLASSES = (
     DWGREADER_OT_chat_send,
     DWGREADER_OT_chat_stop,
-    DWGREADER_OT_chat_line,
     DWGREADER_OT_chat_server,
     DWGREADER_OT_chat_install,
 )

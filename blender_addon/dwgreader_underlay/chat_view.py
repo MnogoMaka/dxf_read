@@ -1971,6 +1971,20 @@ def _apply_changes(context, checkpoint: str, mode: str) -> None:
     _FRAME["key"] = None
 
 
+def _restore_draft_lines(scene) -> None:
+    """Пустое окно после пересоздания снова показывает запасной черновик."""
+    lines = _UI.get("lines") or [""]
+    if any(str(piece).strip() for piece in lines):
+        return
+    saved = str(getattr(scene, "dwgreader_chat_draft", "") or "")
+    if not saved.strip():
+        return
+    _UI["lines"] = saved.split("\n")
+    _UI["row"] = max(0, len(_UI["lines"]) - 1)
+    _UI["col"] = len(_UI["lines"][-1])
+    _UI["anchor"] = None
+
+
 def _scene_mark(scene) -> str:
     return str(getattr(scene, "session_uid", "") or "")
 
@@ -1987,15 +2001,32 @@ def _send(context) -> None:
     if (not text and not photos) or context.scene.dwgreader_chat_busy:
         return
     chat = _chat()
+    saved_lines = list(_UI.get("lines") or [""])
+    saved_row = int(_UI.get("row") or 0)
+    saved_col = int(_UI.get("col") or 0)
+    saved_anchor = _UI.get("anchor")
+    saved_photos = list(photos)
+    saved_names = dict(_UI.get("photo_names") or {})
     chat.set_outgoing_images(photos)
-    block = bpy.data.texts.get(chat.DRAFT_NAME)
-    if block is not None:
-        block.clear()
     context.scene.dwgreader_chat_draft = text
     result = bpy.ops.dwgreader.chat_send()
     if "FINISHED" not in result:
         chat.set_outgoing_images([])
+        _UI["lines"] = saved_lines
+        _UI["row"] = saved_row
+        _UI["col"] = saved_col
+        _UI["anchor"] = saved_anchor
+        _UI["photos"] = saved_photos
+        _UI["photo_names"] = saved_names
         return
+    try:
+        block = bpy.data.texts.get(chat.DRAFT_NAME)
+        if block is not None:
+            written = "\n".join(line.body for line in block.lines).strip()
+            if written == text:
+                block.clear()
+    except Exception:
+        pass
     _UI["lines"] = [""]
     _UI["row"] = 0
     _UI["col"] = 0
@@ -2047,6 +2078,7 @@ class DWGREADER_OT_chat_view(bpy.types.Operator):
         self._owner = owner
         _UI["focus"] = True
         _UI["caret_at"] = time.monotonic()
+        _restore_draft_lines(context.scene)
         try:
             _UI["mcp"] = _chat().port_is_open()
         except Exception:

@@ -172,7 +172,6 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("слишком большой", output)
         self.assertNotIn("base64", output)
 
-    @unittest.skip("этап 6")
     def test_failed_send_does_not_duplicate_message(self) -> None:
         scene = _Scene()
         scene.dwgreader_chat_draft = "привет"
@@ -203,7 +202,6 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(scene.dwgreader_chat_draft, "привет")
         self.assertFalse(scene_chat.job_busy())
 
-    @unittest.skip("этап 6")
     def test_foreign_block_is_not_silently_erased(self) -> None:
         class _Line:
             def __init__(self, body: str) -> None:
@@ -228,7 +226,6 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(block.cleared)
         self.assertEqual(block.lines[0].body, "чужой текст")
 
-    @unittest.skip("этап 6")
     def test_draft_survives_cancelled_send(self) -> None:
         scene = _Scene()
         scene.dwgreader_chat_draft = "черновик"
