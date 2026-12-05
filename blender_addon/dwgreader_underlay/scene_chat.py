@@ -58,6 +58,7 @@ _TURN_STATE: dict[int, str] = {}
 _CANCEL = threading.Event()
 READ_TIMEOUT = 600.0
 RETRY_DELAYS = (0.5, 1.5, 4.0)
+RETRY_DEADLINE = 90.0
 _NO_RETRY_CODES = {
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_user_not_eligible",
@@ -669,7 +670,7 @@ class _Watchdog:
         self._stop.set()
 
 
-def _retry_wait(attempt: int, headers=None) -> None:
+def _retry_delay(attempt: int, headers=None, remaining: float | None = None) -> float:
     delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
     retry_after = ""
     if headers is not None:
@@ -679,7 +680,32 @@ def _retry_wait(attempt: int, headers=None) -> None:
             retry_after = ""
     if retry_after.replace(".", "", 1).isdigit():
         delay = min(max(delay, float(retry_after)), 30.0)
-    time.sleep(delay)
+    else:
+        delay = min(delay, 30.0)
+    if remaining is not None:
+        delay = min(delay, max(0.0, remaining))
+    return delay
+
+
+def _retry_wait(attempt: int, headers=None, remaining: float | None = None) -> bool:
+    """False, если пользователь остановил ответ во время паузы."""
+    delay = _retry_delay(attempt, headers, remaining)
+    if delay <= 0:
+        return not _CANCEL.is_set()
+    return not _CANCEL.wait(delay)
+
+
+def _pause_retry(attempt: int, headers, waited: float, limit_message: str) -> float:
+    """Пауза перед повтором. Отмена и дедлайн 90 с прерывают ожидание."""
+    remaining = RETRY_DEADLINE - waited
+    if remaining <= 0:
+        raise ChatError(limit_message)
+    delay = _retry_delay(attempt, headers, remaining)
+    if delay <= 0:
+        raise ChatError(limit_message)
+    if not _retry_wait(attempt, headers, remaining):
+        raise ChatError("Отменено", "cancelled")
+    return waited + delay
 
 
 def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_summary=None) -> dict:
@@ -687,6 +713,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
     refreshed = False
     refused: set[str] = set()
     attempt = 0
+    waited = 0.0
     while True:
         if _CANCEL.is_set():
             raise ChatError("Отменено", "cancelled")
@@ -730,7 +757,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
             retry_http = error.code in {429, 500, 502, 503, 504} and code not in _NO_RETRY_CODES
             if not retry_http or attempt >= len(RETRY_DELAYS):
                 raise ChatError(_failure_text(raw, error.code), code)
-            _retry_wait(attempt, error.headers)
+            waited = _pause_retry(attempt, error.headers, waited, "ChatGPT не ответил после нескольких попыток")
             attempt += 1
             continue
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
@@ -738,7 +765,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
                 raise ChatError("Отменено", "cancelled") from error
             if attempt >= len(RETRY_DELAYS):
                 raise ChatError(f"Нет соединения с ChatGPT: {error}") from error
-            time.sleep(RETRY_DELAYS[attempt])
+            waited = _pause_retry(attempt, None, waited, "ChatGPT не ответил после нескольких попыток")
             attempt += 1
             continue
         try:
@@ -759,7 +786,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
                     retry_stream = error.code in _RETRY_IN_STREAM or "оборвался" in str(error)
                     if not retry_stream or attempt >= len(RETRY_DELAYS):
                         raise
-                    _retry_wait(attempt)
+                    waited = _pause_retry(attempt, None, waited, "ChatGPT не ответил после нескольких попыток")
                     attempt += 1
         finally:
             watchdog.stop()
@@ -1524,6 +1551,7 @@ def _post_completion(model: str, messages: list, api: dict) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     attempt = 0
+    waited = 0.0
     while True:
         if _CANCEL.is_set():
             raise ChatError("Отменено", "cancelled")
@@ -1535,7 +1563,7 @@ def _post_completion(model: str, messages: list, api: dict) -> dict:
             retry_http = error.code in {429, 500, 502, 503, 504} and code not in _NO_RETRY_CODES
             if not retry_http or attempt >= len(RETRY_DELAYS):
                 raise ChatError(_failure_text(raw, error.code), code)
-            _retry_wait(attempt, error.headers)
+            waited = _pause_retry(attempt, error.headers, waited, "Модель не ответила после нескольких попыток")
             attempt += 1
             continue
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
@@ -1543,7 +1571,7 @@ def _post_completion(model: str, messages: list, api: dict) -> dict:
                 raise ChatError("Отменено", "cancelled") from error
             if attempt >= len(RETRY_DELAYS):
                 raise ChatError(f"Нет соединения с моделью: {error}") from error
-            time.sleep(RETRY_DELAYS[attempt])
+            waited = _pause_retry(attempt, None, waited, "Модель не ответила после нескольких попыток")
             attempt += 1
             continue
         watchdog = _Watchdog(response)

@@ -49,7 +49,6 @@ def _bind(scene: _Scene) -> None:
     )
 
 
-@unittest.skip("этап 2")
 class CancelTests(unittest.TestCase):
     def setUp(self) -> None:
         scene_chat._CANCEL.clear()
@@ -68,6 +67,18 @@ class CancelTests(unittest.TestCase):
         slept.assert_not_called()
         self.assertIs(result, False)
 
+    def test_retry_after_is_capped_at_thirty_seconds(self) -> None:
+        headers = {"Retry-After": "120"}
+        self.assertEqual(scene_chat._retry_delay(0, headers), 30.0)
+        self.assertEqual(scene_chat._retry_delay(0, headers, remaining=10), 10.0)
+
+    def test_retry_deadline_stops_before_another_pause(self) -> None:
+        with self.assertRaises(scene_chat.ChatError) as caught:
+            scene_chat._pause_retry(0, None, scene_chat.RETRY_DEADLINE, "ChatGPT не ответил после нескольких попыток")
+        self.assertIn("нескольких попыток", str(caught.exception))
+        self.assertNotEqual(caught.exception.code, "cancelled")
+
+    @unittest.skip("этап 2.2")
     def test_stream_request_aborts_on_cancel(self) -> None:
         hold = threading.Event()
 
@@ -108,6 +119,7 @@ class CancelTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    @unittest.skip("этап 2.3")
     def test_mcp_socket_closes_on_cancel(self) -> None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
@@ -161,6 +173,7 @@ class CancelTests(unittest.TestCase):
             server.close()
             thread.join(timeout=2)
 
+    @unittest.skip("этап 2.4")
     def test_job_is_abandoned_after_stall(self) -> None:
         scene = _Scene()
         _bind(scene)
