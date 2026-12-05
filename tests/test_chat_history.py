@@ -186,7 +186,10 @@ class HistoryTests(unittest.TestCase):
                 patch.object(scene_chat, "_refresh_stale_mcp", return_value=False), \
                 patch.object(scene_chat, "port_open", return_value=True), \
                 patch.object(scene_chat.threading, "Thread", Boom):
-            result = operator.execute(scene_chat.bpy.context)
+            try:
+                result = operator.execute(scene_chat.bpy.context)
+            except Exception as error:
+                self.fail(f"отправка не откатила журнал: {type(error).__name__}: {error}")
         self.assertIn("CANCELLED", result)
         self.assertEqual(json.loads(scene.dwgreader_chat_log), [])
         self.assertEqual(scene.dwgreader_chat_draft, "привет")

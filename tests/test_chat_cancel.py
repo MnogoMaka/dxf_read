@@ -65,8 +65,8 @@ class CancelTests(unittest.TestCase):
         scene_chat._CANCEL.set()
         with patch.object(scene_chat.time, "sleep") as slept:
             result = scene_chat._retry_wait(0)
-        self.assertFalse(result)
         slept.assert_not_called()
+        self.assertIs(result, False)
 
     def test_stream_request_aborts_on_cancel(self) -> None:
         hold = threading.Event()
@@ -77,7 +77,7 @@ class CancelTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                hold.wait(8)
+                hold.wait(3)
 
             def log_message(self, _fmt, *_args):
                 return
@@ -87,14 +87,19 @@ class CancelTests(unittest.TestCase):
         thread.start()
         scene_chat.RESPONSES_URL = f"http://127.0.0.1:{server.server_address[1]}/v1/responses"
         previous = scene_chat.READ_TIMEOUT
-        scene_chat.READ_TIMEOUT = 8.0
+        scene_chat.READ_TIMEOUT = 1.5
         threading.Timer(0.2, scene_chat._CANCEL.set).start()
         started = time.monotonic()
         try:
-            with self.assertRaises(scene_chat.ChatError) as caught:
+            try:
                 scene_chat.complete_turn("token", "gpt-test", [], "жди")
-            self.assertLess(time.monotonic() - started, 2.0)
-            self.assertEqual(caught.exception.code, "cancelled")
+            except scene_chat.ChatError as error:
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual(error.code, "cancelled")
+            except Exception as error:
+                self.fail(f"отмена не прервала поток: {type(error).__name__}: {error}")
+            else:
+                self.fail("отмена не прервала поток")
         finally:
             scene_chat.READ_TIMEOUT = previous
             hold.set()
@@ -109,16 +114,24 @@ class CancelTests(unittest.TestCase):
         server.listen(1)
         port = server.getsockname()[1]
 
+        stop = threading.Event()
+
         def accept_and_hold() -> None:
             try:
                 conn, _addr = server.accept()
             except OSError:
                 return
             try:
-                conn.recv(4096)
-                time.sleep(30)
-            except OSError:
-                pass
+                while not stop.is_set():
+                    try:
+                        conn.settimeout(0.05)
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
             finally:
                 try:
                     conn.close()
@@ -131,13 +144,19 @@ class CancelTests(unittest.TestCase):
         threading.Timer(0.2, cancel.set).start()
         started = time.monotonic()
         try:
-            with self.assertRaises(scene_chat.BridgeError) as caught:
+            try:
                 scene_chat.send_command(
-                    "ping", {}, host="127.0.0.1", port=port, timeout=30, cancel=cancel,
+                    "ping", {}, host="127.0.0.1", port=port, timeout=3, cancel=cancel,
                 )
-            self.assertLess(time.monotonic() - started, 2.0)
-            self.assertEqual(str(caught.exception), "Отменено")
+            except scene_chat.BridgeError as error:
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual(str(error), "Отменено")
+            except TypeError as error:
+                self.fail(f"send_command не принимает отмену: {error}")
+            else:
+                self.fail("команда завершилась без отмены")
         finally:
+            stop.set()
             cancel.set()
             server.close()
             thread.join(timeout=2)

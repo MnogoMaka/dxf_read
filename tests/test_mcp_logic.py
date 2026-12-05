@@ -17,7 +17,8 @@ def load_pick():
 
     scenes: [{"key", "uid", "name"}]
     windows: [{"scene_key", "chat"}]
-    возврат: (scene | None, window | None, reason)
+    Возврат как у _dwg_target: (scene, window, "") если исполнять можно,
+    иначе (None, None, reason). Окно чата (chat=True) окном задания не считается.
     """
     source = ADDON.read_text(encoding="utf-8")
     marker = "def dwg_pick_window"

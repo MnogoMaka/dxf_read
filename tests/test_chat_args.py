@@ -61,6 +61,7 @@ class ToolArgTests(unittest.TestCase):
         with patch.object(scene_chat, "_urlopen", urlopen):
             scene_chat.complete_turn("token", "gpt-test", [], "построй")
         self.assertEqual(self.seen, [])
+        self.assertGreaterEqual(len(captured), 2, "после битых аргументов нужен следующий запрос")
         blob = json.dumps(captured[1], ensure_ascii=False)
         self.assertIn("invalid_arguments", blob)
 
@@ -77,17 +78,25 @@ class ToolArgTests(unittest.TestCase):
         self.assertEqual(sized["max_size"], 2048)
 
     def test_failure_budget_stops_the_turn(self) -> None:
+        calls = {"n": 0}
+
         def urlopen(_request, _timeout):
+            calls["n"] += 1
             return FakeResponse(_call_body('{"code":'))
 
         with patch.object(scene_chat, "_urlopen", urlopen):
             with self.assertRaises(scene_chat.ChatError) as caught:
                 scene_chat.complete_turn("token", "gpt-test", [], "построй")
         self.assertIn("несколько раз", str(caught.exception))
+        self.assertEqual(calls["n"], 3)
         self.assertEqual(self.seen, [])
 
     def test_large_dict_is_valid_json(self) -> None:
-        parsed = json.loads(scene_chat._as_text({"value": "x" * 20000}))
+        text = scene_chat._as_text({"value": "x" * 20000})
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as error:
+            self.fail(f"обрезанный ответ не JSON: {error}")
         self.assertTrue(parsed["truncated"])
         self.assertGreater(parsed["length"], 8000)
         self.assertIsInstance(parsed["preview"], str)

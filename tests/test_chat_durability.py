@@ -121,6 +121,7 @@ class DurabilityTests(unittest.TestCase):
         scene_chat.bpy.data.filepath = "one-copy.blend"
         self.assertIsNone(scene_chat._finish_timer())
         log = json.loads(scene.dwgreader_chat_log)
+        self.assertGreater(len(log), 0, scene.dwgreader_status)
         self.assertEqual(log[-1]["text"], "ответ на месте")
         self.assertNotIn("Файл сменился", scene.dwgreader_status)
 
