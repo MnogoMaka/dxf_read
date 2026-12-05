@@ -33,7 +33,6 @@ def load_pick():
     return namespace["dwg_pick_window"]
 
 
-@unittest.skip("этап 3")
 class WindowPickTests(unittest.TestCase):
     def setUp(self) -> None:
         self.pick = load_pick()

@@ -1548,11 +1548,22 @@ class BlenderMCPServer:
         # DWGREADER chat jobs carry the scene identity captured at job start.
         # Checked here, in the main thread, immediately before execution.
         guard = params.pop("_dwg_guard", None)
-        if guard:
-            refusal = _dwg_guard_refusal(guard)
-            if refusal:
-                return {"status": "error", "message": refusal}
+        if not guard:
+            return self._dispatch_guarded(cmd_type, params, None)
+        scene, window, reason = _dwg_target(guard)
+        if reason:
+            return {"status": "error", "message": reason}
+        try:
+            override = bpy.context.temp_override(window=window)
+        except Exception:
+            return {"status": "error", "message": "Не удалось переключить контекст на сцену задания."}
+        with override:
+            if bpy.context.scene is not scene:
+                return {"status": "error", "message": "Не удалось переключить контекст на сцену задания."}
+            return self._dispatch_guarded(cmd_type, params, guard)
 
+    def _dispatch_guarded(self, cmd_type, params, guard):
+        """Handlers. With a guard, the caller already switched to the job window."""
         # Trivial liveness check. Touches no bpy data, so a successful ping
         # alongside a failing command isolates data access from transport.
         if cmd_type == "ping":
@@ -6800,18 +6811,90 @@ def _dwg_command_allowed(guard):
         return True
 
 
+def dwg_pick_window(scene_key, scenes, windows, scene_uid=0):
+    """Какую сцену и окно можно менять. Окно чата (chat=True) не считается.
+
+    scenes: [{"key", "uid", "name"}]
+    windows: [{"scene_key", "chat"}]
+    Возврат: (scene, window, "") либо (None, None, reason).
+    """
+    scene = None
+    for item in scenes:
+        if str(item.get("key") or "") != str(scene_key or ""):
+            continue
+        if scene_uid and int(item.get("uid") or 0) != int(scene_uid):
+            continue
+        scene = item
+        break
+    if scene is None:
+        return None, None, "Сцена задания закрыта. Команды остановлены."
+    window = None
+    for item in windows:
+        if item.get("chat"):
+            continue
+        if str(item.get("scene_key") or "") != str(scene_key or ""):
+            continue
+        window = item
+        break
+    if window is None:
+        return None, None, "Сцена задания не открыта ни в одном окне. Откройте её и повторите."
+    return scene, window, ""
+
+
+def _window_is_chat(window) -> bool:
+    """Окно чата переведено в редактор изображений и не имеет 3D-вида."""
+    screen = getattr(window, "screen", None)
+    if screen is None:
+        return True
+    for area in getattr(screen, "areas", []) or []:
+        if getattr(area, "type", None) == "VIEW_3D":
+            return False
+    return True
+
+
+def _dwg_target(guard):
+    """(scene, window, "") если можно исполнять; (None, None, reason) если нельзя."""
+    scenes = []
+    scene_rows = []
+    for scene in list(getattr(getattr(bpy, "data", None), "scenes", []) or []):
+        try:
+            key = str(scene.get("dwgreader_scene_key") or "")
+            uid = int(getattr(scene, "session_uid", 0) or 0)
+        except Exception:
+            continue
+        scenes.append({"key": key, "uid": uid, "name": getattr(scene, "name", "")})
+        scene_rows.append(scene)
+    windows = []
+    window_rows = []
+    manager = getattr(getattr(bpy, "context", None), "window_manager", None)
+    for window in list(getattr(manager, "windows", []) or []):
+        try:
+            current = getattr(window, "scene", None)
+            key = str(current.get("dwgreader_scene_key") or "") if current is not None else ""
+            chat = _window_is_chat(window)
+        except Exception:
+            continue
+        windows.append({"scene_key": key, "chat": chat})
+        window_rows.append(window)
+    picked_scene, picked_window, reason = dwg_pick_window(
+        str(guard.get("scene_key") or ""),
+        scenes,
+        windows,
+        int(guard.get("scene_uid") or 0),
+    )
+    if reason:
+        return None, None, reason
+    scene = next((candidate for candidate, row in zip(scene_rows, scenes) if row is picked_scene), None)
+    window = next((candidate for candidate, row in zip(window_rows, windows) if row is picked_window), None)
+    if scene is None or window is None:
+        return None, None, "Сцена задания не открыта ни в одном окне. Откройте её и повторите."
+    return scene, window, ""
+
+
 def _dwg_guard_refusal(guard):
-    """Проверка контекста задания DWGREADER в основном потоке перед исполнением команды."""
-    scene = getattr(bpy.context, "scene", None)
-    key = str(scene.get("dwgreader_scene_key") or "") if scene is not None else ""
-    uid = int(getattr(scene, "session_uid", 0) or 0) if scene is not None else 0
-    if (
-        scene is None
-        or key != str(guard.get("scene_key") or "")
-        or (int(guard.get("scene_uid") or 0) and uid != int(guard.get("scene_uid") or 0))
-    ):
-        return "Сцена изменилась. Команды остановлены, чтобы не менять другую сцену."
-    return None
+    """Совместимость со старым вызовом: None, если команду можно исполнять."""
+    _scene, _window, reason = _dwg_target(guard)
+    return reason or None
 
 
 if __name__ == "__main__":
