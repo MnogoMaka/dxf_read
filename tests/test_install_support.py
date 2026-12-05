@@ -16,6 +16,12 @@ from install_support import (
     classify_block_reason,
     compose_mcp_addon,
     deps_ready,
+    PACKAGE_REINSTALL,
+    mcp_build,
+    mcp_package_stale,
+    mcp_strips_scene_guard,
+    package_notice,
+    refresh_installed_mcp,
     is_windows_arm,
     looks_like_msi,
     mcp_vendor_prefix,
@@ -123,9 +129,78 @@ class McpTests(unittest.TestCase):
             self.assertIn("import requests", first)
             second = compose_mcp_addon(first, vendor)
             self.assertEqual(second, first)
+            self.assertFalse(mcp_strips_scene_guard(first))
             namespace: dict = {}
             exec(mcp_vendor_prefix(vendor), namespace)
             self.assertIn(str(vendor.resolve()), namespace["sys"].path)
+
+    def test_stale_mcp_file_is_replaced_once(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            vendor = root / "vendor"
+            vendor.mkdir()
+            source = root / "addon.py"
+            source.write_text(
+                'DWGREADER_MCP_BUILD = "2026-12-07.1"\nparams.pop("_dwg_guard", None)\n',
+                encoding="utf-8",
+            )
+            addons = root / "addons"
+            addons.mkdir()
+            target = addons / "blender_mcp.py"
+            target.write_text(
+                'DWGREADER_MCP_BUILD = "2026-12-01.1"\nparams.pop("_dwg_guard", None)\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(refresh_installed_mcp(addons, source, vendor))
+            written = target.read_text(encoding="utf-8")
+            self.assertEqual(mcp_build(written), (2026, 12, 7, 1))
+            self.assertTrue(mcp_strips_scene_guard(written))
+            self.assertIn(repr(str(vendor.resolve())), written)
+            self.assertFalse(refresh_installed_mcp(addons, source, vendor))
+            package = addons / "blender_mcp"
+            package.mkdir()
+            (package / "__init__.py").write_text('DWGREADER_MCP_BUILD = "2026-12-01.1"\n', encoding="utf-8")
+            target.write_text("old\n", encoding="utf-8")
+            self.assertFalse(refresh_installed_mcp(addons, source, vendor))
+            self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+            self.assertEqual(package_notice(), PACKAGE_REINSTALL)
+
+    def test_newer_build_is_not_downgraded(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            vendor = root / "vendor"
+            vendor.mkdir()
+            source = root / "addon.py"
+            source.write_text(
+                'DWGREADER_MCP_BUILD = "2026-12-07.1"\nparams.pop("_dwg_guard", None)\n',
+                encoding="utf-8",
+            )
+            addons = root / "addons"
+            addons.mkdir()
+            target = addons / "blender_mcp.py"
+            current = 'DWGREADER_MCP_BUILD = "2026-12-08.1"\nparams.pop("_dwg_guard", None)\n'
+            target.write_text(current, encoding="utf-8")
+            self.assertFalse(refresh_installed_mcp(addons, source, vendor))
+            self.assertEqual(target.read_text(encoding="utf-8"), current)
+
+    def test_buildless_source_still_uses_guard_check(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            vendor = root / "vendor"
+            vendor.mkdir()
+            source = root / "addon.py"
+            source.write_text('params.pop("_dwg_guard", None)\n', encoding="utf-8")
+            addons = root / "addons"
+            addons.mkdir()
+            target = addons / "blender_mcp.py"
+            fresh = 'params.pop("_dwg_guard", None)\n'
+            target.write_text(fresh, encoding="utf-8")
+            self.assertFalse(refresh_installed_mcp(addons, source, vendor))
+            self.assertEqual(target.read_text(encoding="utf-8"), fresh)
+            target.write_text("def get_scene_info(self):\n    return {}\n", encoding="utf-8")
+            self.assertTrue(refresh_installed_mcp(addons, source, vendor))
+            self.assertTrue(mcp_strips_scene_guard(target.read_text(encoding="utf-8")))
+            self.assertFalse(mcp_package_stale("x = 1\n", source.read_text(encoding="utf-8")))
 
 
 class SearchTests(unittest.TestCase):

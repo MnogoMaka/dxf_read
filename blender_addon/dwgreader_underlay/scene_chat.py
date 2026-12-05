@@ -20,7 +20,7 @@ from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 
 from . import chatgpt_auth, scene_changes
-from .install_support import compose_mcp_addon, deps_ready
+from .install_support import compose_mcp_addon, deps_ready, package_notice, refresh_installed_mcp
 from .mcp_bridge import BridgeError, port_open, send_command
 
 
@@ -300,6 +300,30 @@ def port_is_open() -> bool:
 
 def forget_port() -> None:
     _PORT["at"] = 0.0
+
+
+def _refresh_stale_mcp() -> bool:
+    """Ставит сервер из комплекта, если сборка копии старше или она не снимает метку сцены."""
+    addon = Path(__file__).resolve().parent
+    try:
+        scripts = bpy.utils.user_resource("SCRIPTS", path="addons", create=False)
+    except Exception:
+        return False
+    if not scripts:
+        return False
+    try:
+        return refresh_installed_mcp(Path(scripts), addon / "mcp_for_blender" / "addon.py", addon / "vendor")
+    except OSError:
+        return False
+
+
+_MCP_RESTART = "Сервер MCP обновлён. Перезапустите Blender и запустите сервер снова"
+
+
+def _mcp_update_reason() -> str:
+    if _refresh_stale_mcp():
+        return _MCP_RESTART
+    return package_notice()
 
 
 def mcp_operator_ready() -> bool:
@@ -2464,6 +2488,11 @@ class DWGREADER_OT_chat_send(Operator):
                 scene.dwgreader_status = "Нет адреса и модели API"
                 self.report({"WARNING"}, "Нет адреса и модели API")
                 return {"CANCELLED"}
+        reason = _mcp_update_reason()
+        if reason:
+            scene.dwgreader_status = reason
+            self.report({"WARNING"}, reason)
+            return {"CANCELLED"}
         if not port_open():
             scene.dwgreader_status = "Сервер MCP не запущен"
             self.report({"WARNING"}, "Сервер MCP не запущен")
@@ -2536,6 +2565,11 @@ class DWGREADER_OT_chat_server(Operator):
     def execute(self, context):
         if not mcp_operator_ready():
             return bpy.ops.dwgreader.chat_install()
+        reason = _mcp_update_reason()
+        if reason:
+            context.scene.dwgreader_status = reason
+            self.report({"WARNING"}, reason)
+            return {"CANCELLED"}
         try:
             bpy.ops.blendermcp.start_server()
         except Exception as error:
@@ -2578,6 +2612,11 @@ class DWGREADER_OT_chat_install(Operator):
             self.report({"ERROR"}, "Сначала нажмите «Установить библиотеки»")
             return {"CANCELLED"}
         if mcp_operator_ready():
+            reason = _mcp_update_reason()
+            if reason:
+                context.scene.dwgreader_status = reason
+                self.report({"WARNING"}, reason)
+                return {"CANCELLED"}
             error = _start_mcp_server()
             if error:
                 self.report({"ERROR"}, error)

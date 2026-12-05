@@ -258,6 +258,73 @@ def compose_mcp_addon(source_text: str, vendor: Path) -> str:
     return prefix + "\n" + source_text
 
 
+def mcp_strips_scene_guard(source_text: str) -> bool:
+    """Сервер снимает метку сцены до вызова команды, а не передаёт её аргументом."""
+    return 'params.pop("_dwg_guard"' in source_text or "params.pop('_dwg_guard'" in source_text
+
+
+_BUILD_RE = re.compile(r'DWGREADER_MCP_BUILD\s*=\s*"([^"]+)"')
+PACKAGE_REINSTALL = "Переустановите MCP for Blender из панели"
+_PACKAGE_NOTICE = ""
+
+
+def mcp_build(text: str) -> tuple:
+    """Номер сборки DWGREADER внутри текста аддона. Пустой кортеж — маркера нет."""
+    match = _BUILD_RE.search(text or "")
+    if match is None:
+        return ()
+    return tuple(int(part) for part in re.findall(r"\d+", match.group(1)))
+
+
+def package_notice() -> str:
+    return _PACKAGE_NOTICE
+
+
+def mcp_package_stale(package_text: str, source_text: str) -> bool:
+    """Пакет addons/blender_mcp старше исходника из комплекта."""
+    source_build = mcp_build(source_text)
+    if not source_build:
+        return False
+    package_build = mcp_build(package_text)
+    return (not package_build) or package_build < source_build
+
+
+def _mcp_copy_is_stale(copy: str, source_text: str) -> bool:
+    source_build = mcp_build(source_text)
+    if source_build:
+        copy_build = mcp_build(copy)
+        return (not copy_build) or copy_build < source_build or not mcp_strips_scene_guard(copy)
+    return not mcp_strips_scene_guard(copy)
+
+
+def refresh_installed_mcp(addons_dir: Path, source: Path, vendor: Path) -> bool:
+    """Перезаписывает blender_mcp.py, если сборка копии старше или она не снимает метку сцены.
+
+    Пакет addons/blender_mcp не переписывается. True — файл обновлён.
+    """
+    global _PACKAGE_NOTICE
+    _PACKAGE_NOTICE = ""
+    folder = Path(addons_dir)
+    source_path = Path(source)
+    source_text = source_path.read_text(encoding="utf-8") if source_path.is_file() else ""
+    package_init = folder / "blender_mcp" / "__init__.py"
+    if package_init.is_file():
+        if mcp_package_stale(package_init.read_text(encoding="utf-8"), source_text):
+            _PACKAGE_NOTICE = PACKAGE_REINSTALL
+        return False
+    target = folder / "blender_mcp.py"
+    if not target.is_file() or not source_text:
+        return False
+    copy = target.read_text(encoding="utf-8")
+    if not _mcp_copy_is_stale(copy, source_text):
+        return False
+    body = compose_mcp_addon(source_text, Path(vendor))
+    if not mcp_build(source_text) and not mcp_strips_scene_guard(body):
+        return False
+    target.write_text(body, encoding="utf-8")
+    return True
+
+
 if __name__ == "__main__":
     import sys
 
