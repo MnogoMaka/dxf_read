@@ -41,7 +41,6 @@ def _turn(body: bytes):
     return result, seen
 
 
-@unittest.skip("этап 1")
 class StreamTests(unittest.TestCase):
     def test_partial_text_is_preserved_on_failure(self) -> None:
         body = _events(

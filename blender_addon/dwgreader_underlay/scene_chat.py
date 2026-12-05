@@ -340,6 +340,31 @@ def _failure_text(raw: str, status: int) -> str:
     return message or f"ChatGPT ответил HTTP {status}"
 
 
+def _message_has_text(item: dict) -> bool:
+    for block in item.get("content") or []:
+        if isinstance(block, dict) and str(block.get("text") or ""):
+            return True
+    return False
+
+
+def _write_stream_text(output: list, text: str) -> None:
+    """Пустой message получает уже пришедший текст. Отдельное сообщение добавляется, только если message не было."""
+    if not text:
+        return
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        if _message_has_text(item):
+            continue
+        item["content"] = [{"type": "output_text", "text": text}]
+        return
+    output.append({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    })
+
+
 def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -> dict:
     """План ChatGPT отдаёт ответ потоком. Вызов инструмента лежит в output_item.done, а response.completed часто приходит пустым."""
     event = "message"
@@ -347,12 +372,15 @@ def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -
     completed: dict | None = None
     failed = ""
     failed_code = ""
+    terminal = ""
+    incomplete_reason = ""
+    text_done = ""
     streamed: dict[int, dict] = {}
     text_parts: list[str] = []
     summaries: list[str] = []
 
     def flush() -> None:
-        nonlocal event, completed, failed, failed_code
+        nonlocal event, completed, failed, failed_code, terminal, incomplete_reason, text_done
         if not data_lines:
             event = "message"
             return
@@ -373,6 +401,25 @@ def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -
             body = payload.get("response")
             if isinstance(body, dict):
                 completed = body
+                if str(body.get("status") or "") == "incomplete":
+                    terminal = "incomplete"
+                    details = body.get("incomplete_details") if isinstance(body.get("incomplete_details"), dict) else {}
+                    incomplete_reason = str(details.get("reason") or incomplete_reason)
+                else:
+                    terminal = "completed"
+        elif kind == "response.incomplete":
+            terminal = "incomplete"
+            body = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+            details = body.get("incomplete_details") if isinstance(body.get("incomplete_details"), dict) else {}
+            if not details and isinstance(payload.get("incomplete_details"), dict):
+                details = payload["incomplete_details"]
+            incomplete_reason = str(details.get("reason") or incomplete_reason)
+            if completed is None and body:
+                completed = body
+        elif kind == "response.output_text.done":
+            done = str(payload.get("text") or "")
+            if done:
+                text_done = done
         elif kind == "response.output_item.added":
             item = payload.get("item")
             if isinstance(item, dict):
@@ -415,6 +462,7 @@ def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -
                 err = body.get("error") if isinstance(body.get("error"), dict) else {}
             failed_code = str(err.get("code") or "")
             failed = str(err.get("message") or failed_code or kind)
+            terminal = "failed"
 
     for line in response:
         if _CANCEL.is_set():
@@ -430,28 +478,36 @@ def _completed_response(response, on_text=None, on_tool=None, on_summary=None) -
         elif text.startswith("data:"):
             data_lines.append(text[5:].lstrip())
     flush()
-    if failed and completed is None and not streamed:
+    status = terminal or "truncated"
+    if not isinstance(completed, dict):
+        completed = {}
+    err = completed.get("error")
+    if isinstance(err, dict) and (err.get("message") or err.get("code")) and status != "failed":
+        failed_code = str(err.get("code") or failed_code)
+        failed = str(err.get("message") or failed)
+        status = "failed"
+    own_output = [item for item in completed.get("output") or [] if isinstance(item, dict)]
+    if own_output:
+        output = own_output
+    else:
+        output = [streamed[index] for index in sorted(streamed)]
+    arrived = "".join(text_parts) or text_done
+    _write_stream_text(output, arrived)
+    if not output and status == "failed":
         raise ChatError(
             _failure_text(json.dumps({"error": {"code": failed_code, "message": failed}}), 0),
             failed_code,
         )
-    if completed is None and not streamed and not text_parts:
+    if not output and status == "truncated":
         raise ChatError("Ответ ChatGPT оборвался")
-    if completed is None:
-        completed = {}
-    output = [item for item in completed.get("output") or [] if isinstance(item, dict)]
-    if not output:
-        output = [streamed[index] for index in sorted(streamed)]
-        if text_parts and not any(item.get("type") == "message" for item in output):
-            output.append({
-                "type": "message",
-                "content": [{"type": "output_text", "text": "".join(text_parts)}],
-            })
     completed["output"] = output
-    err = completed.get("error")
-    if isinstance(err, dict) and (err.get("message") or err.get("code")):
-        code = str(err.get("code") or "")
-        raise ChatError(_failure_text(json.dumps({"error": err}), 0), code)
+    completed["_status"] = status
+    if status == "failed":
+        completed["_failure"] = {"code": failed_code, "message": failed}
+    if status == "incomplete":
+        completed["_incomplete"] = incomplete_reason
+    if text_done:
+        completed["_text_done"] = text_done
     if summaries:
         completed["_summary"] = "".join(summaries).strip()
     return completed
@@ -692,6 +748,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
         try:
             with response:
                 try:
+                    # Частичный failed/incomplete/truncated не повторяем: повтор затёр бы уже показанный текст.
                     return _completed_response(response, on_text=on_text, on_tool=on_tool, on_summary=on_summary)
                 except ChatError as error:
                     if _CANCEL.is_set() or error.code == "cancelled":
@@ -1555,11 +1612,22 @@ def complete_turn(
             text = _message_text(output) or text
             summary = str(body.get("_summary") or _LIVE.get("summary") or "")
             calls = [item for item in output if item.get("type") == "function_call"]
+            status = str(body.get("_status") or "completed")
+            if status in {"incomplete", "truncated", "failed"} and calls:
+                recorded.append({
+                    "role": "assistant",
+                    "text": text or "Поток оборвался до вызова инструмента.",
+                    "call_ids": [],
+                    "truncated": True,
+                })
+                raise ChatError("Ответ оборвался. Команды не выполнены.", "truncated")
             call_ids = [str(call.get("call_id") or "") for call in calls]
             _REPLAY.put(text, call_ids, _snapshot(output))
             entry = {"role": "assistant", "text": text, "call_ids": call_ids}
             if summary:
                 entry["summary"] = summary
+            if status in {"incomplete", "truncated", "failed"}:
+                entry["truncated"] = True
             if not calls:
                 if image:
                     entry["image"] = image
