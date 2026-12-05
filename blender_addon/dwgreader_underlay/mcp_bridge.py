@@ -12,6 +12,8 @@ from typing import Any
 
 HOST = "127.0.0.1"
 PORT = 9876
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+_READ_SLICE = 0.2
 
 
 class BridgeError(Exception):
@@ -27,25 +29,30 @@ def port_open(host: str = HOST, port: int = PORT, timeout: float = 0.4) -> bool:
 
 
 def _read_json(sock: socket.socket, timeout: float, cancel: threading.Event | None = None) -> dict[str, Any]:
-    """Читает один JSON-объект. Неполный UTF-8 на границе пакета не рвёт ответ."""
+    """Читает один JSON-объект. Срок общий на весь ответ, не на каждый пакет."""
     decoder = codecs.getincrementaldecoder("utf-8")()
     parts: list[str] = []
-    deadline = time.monotonic() + timeout
-    sock.settimeout(0.2 if cancel is not None else timeout)
+    received = 0
+    deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         if cancel is not None and cancel.is_set():
             raise BridgeError("Отменено")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pending = decoder.getstate()[0]
+            if parts or pending:
+                raise BridgeError("Ответ MCP оборвался")
+            raise BridgeError("MCP не ответил вовремя")
+        try:
+            sock.settimeout(min(_READ_SLICE, remaining))
+        except OSError:
+            pass
         try:
             chunk = sock.recv(8192)
         except socket.timeout as error:
             if cancel is not None and cancel.is_set():
                 raise BridgeError("Отменено") from error
-            if cancel is not None and time.monotonic() < deadline:
-                continue
-            pending = decoder.getstate()[0]
-            if parts or pending:
-                raise BridgeError("Ответ MCP оборвался") from error
-            raise BridgeError("MCP не ответил вовремя") from error
+            continue
         if not chunk:
             try:
                 tail = decoder.decode(b"", final=True)
@@ -56,6 +63,9 @@ def _read_json(sock: socket.socket, timeout: float, cancel: threading.Event | No
             if not parts:
                 raise BridgeError("Соединение с MCP закрыто")
             break
+        received += len(chunk)
+        if received > MAX_RESPONSE_BYTES:
+            raise BridgeError("Ответ MCP слишком большой")
         try:
             parts.append(decoder.decode(chunk, final=False))
         except UnicodeDecodeError as error:

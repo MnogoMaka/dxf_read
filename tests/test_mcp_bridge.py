@@ -5,6 +5,7 @@ import socket
 import sys
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender_addon" / "dwgreader_underlay"))
@@ -153,6 +154,32 @@ class PacketTests(unittest.TestCase):
         self.assertIn("не ответил", self._error(_Chunks([], timeout_after=0)))
         self.assertIn("оборвался", self._error(_Chunks([b'{"a":'], timeout_after=1)))
         self.assertIn("не объект", self._error(_Chunks([b"[1, 2]"])))
+
+    def test_each_recv_uses_a_slice_of_the_deadline(self) -> None:
+        class _Slow:
+            def __init__(self) -> None:
+                self.last = 99.0
+                self.tries = 0
+
+            def settimeout(self, value: float) -> None:
+                self.last = value
+
+            def recv(self, _size: int) -> bytes:
+                self.tries += 1
+                if self.tries < 3:
+                    raise socket.timeout()
+                return b'{"ok": 1}'
+
+        sock = _Slow()
+        self.assertEqual(_read_json(sock, 30.0), {"ok": 1})
+        self.assertLessEqual(sock.last, 0.2)
+
+    def test_oversized_response_is_rejected(self) -> None:
+        import mcp_bridge
+
+        with mock.patch.object(mcp_bridge, "MAX_RESPONSE_BYTES", 8):
+            message = self._error(_Chunks([b'{"name": "too-long"}']))
+        self.assertIn("слишком большой", message)
 
 
 if __name__ == "__main__":

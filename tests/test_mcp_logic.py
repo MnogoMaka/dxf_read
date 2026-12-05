@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,50 @@ class SceneInfoPayloadTests(unittest.TestCase):
         self.assertEqual(info["object_count"], 1)
         self.assertEqual(len(info["objects"]), 1)
         self.assertEqual(info["materials_count"], 1)
+
+
+def load_transport():
+    source = ADDON.read_text(encoding="utf-8")
+    start = source.index("EXECUTE_OUTPUT_LIMIT")
+    end = source.index("def scene_info_payload")
+    namespace = {"json": __import__("json"), "traceback": __import__("traceback")}
+    exec(source[start:end], namespace)
+    return namespace
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.code = load_transport()
+
+    def test_several_commands_are_split(self) -> None:
+        raw = b'{"type": "ping"}{"type": "look"}'
+        commands, rest, bad = self.code["take_json_commands"](raw)
+        self.assertFalse(bad)
+        self.assertEqual(rest, b"")
+        self.assertEqual([item["type"] for item in commands], ["ping", "look"])
+
+    def test_incomplete_json_waits(self) -> None:
+        commands, rest, bad = self.code["take_json_commands"](b'{"type": "ping"}{')
+        self.assertFalse(bad)
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(rest.startswith(b"{"))
+
+    def test_bad_json_is_rejected(self) -> None:
+        commands, rest, bad = self.code["take_json_commands"](b"not json")
+        self.assertTrue(bad)
+        self.assertEqual(commands, [])
+        self.assertEqual(rest, b"")
+
+    def test_failure_trace_and_output_are_capped(self) -> None:
+        try:
+            raise RuntimeError("x" * 9000)
+        except RuntimeError as error:
+            payload = json.loads(self.code["execute_failure"](error, "y" * (64 * 1024 + 20)))
+        self.assertEqual(payload["exception_type"], "RuntimeError")
+        self.assertLessEqual(len(payload["traceback"]), 8000)
+        self.assertLessEqual(len(payload["message"]), 8000)
+        self.assertIn("[вывод обрезан]", payload["output"])
+        self.assertLess(len(payload["output"]), 64 * 1024 + 40)
 
 
 class WindowPickTests(unittest.TestCase):

@@ -4,6 +4,7 @@ import re
 import textwrap
 import bpy
 import mathutils
+import bmesh
 import json
 import threading
 import socket
@@ -24,7 +25,7 @@ import hashlib, hmac, base64
 import os.path as osp
 from collections import deque
 from urllib.parse import quote, urlencode, urlparse, urlunparse, parse_qsl
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from bpy.app.handlers import persistent
 
 bl_info = {
@@ -1498,22 +1499,22 @@ class BlenderMCPServer:
                         break
 
                     buffer += data
-                    try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
-
+                    commands, buffer, bad = take_json_commands(buffer)
+                    for command in commands:
                         # Hand off to the main thread. Never call
                         # bpy.app.timers.register() from here - it is not
                         # thread-safe and the callback can be silently lost.
                         print(f"Queued command: {command.get('type')}")
                         self.command_queue.put((command, client))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        # Incomplete data, wait for more. A multi-byte UTF-8
-                        # character can land split across a recv() chunk
-                        # boundary, which fails decode() before json.loads()
-                        # ever runs - that's incomplete data too, not garbage.
-                        pass
+                    if bad:
+                        try:
+                            client.sendall(json.dumps({
+                                "status": "error",
+                                "message": "bad json",
+                            }).encode("utf-8"))
+                        except Exception:
+                            print("Failed to send response - client disconnected")
+                        break
                 except socket.timeout:
                     # Expected; loop round and re-check self.running.
                     continue
@@ -2323,30 +2324,14 @@ class BlenderMCPServer:
     def execute_code(self, code):
         """Execute arbitrary Blender Python code"""
         # This is powerful but potentially dangerous - use with caution
+        namespace = {"bpy": bpy, "bmesh": bmesh, "mathutils": mathutils}
+        capture_buffer = io.StringIO()
         try:
-            # Create a local namespace for execution
-            namespace = {"bpy": bpy}
-
-            # Capture stdout during execution, and return it as result
-            capture_buffer = io.StringIO()
-            with redirect_stdout(capture_buffer):
+            with redirect_stdout(capture_buffer), redirect_stderr(capture_buffer):
                 exec(code, namespace)
-
-            captured_output = capture_buffer.getvalue()
-            return {"executed": True, "result": captured_output}
-        except Exception as e:
-            # Give the caller the same detail we have: exception type, message,
-            # and a full traceback (with line numbers into the submitted code),
-            # instead of collapsing everything into one string. Callers that ran
-            # a multi-line script otherwise cannot tell which line failed.
-            tb = traceback.format_exc()
-            raise Exception(
-                json.dumps({
-                    "exception_type": type(e).__name__,
-                    "message": str(e),
-                    "traceback": tb,
-                })
-            )
+        except Exception as error:
+            raise Exception(execute_failure(error, capture_buffer.getvalue())) from error
+        return {"executed": True, "result": clip_execute_output(capture_buffer.getvalue())}
 
     # ------------------------------------------------------------------
     # Documentation / introspection helpers.
@@ -6793,6 +6778,61 @@ def _dwg_command_allowed(guard):
         return bool(chat.command_allowed(guard.get("job_id"), guard.get("issued_at")))
     except Exception:
         return True
+
+
+EXECUTE_OUTPUT_LIMIT = 64 * 1024
+EXECUTE_TRACE_LIMIT = 8000
+
+
+def clip_execute_output(text: str) -> str:
+    if len(text) <= EXECUTE_OUTPUT_LIMIT:
+        return text
+    return text[:EXECUTE_OUTPUT_LIMIT] + "\n[вывод обрезан]"
+
+
+def execute_failure(error: BaseException, output: str) -> str:
+    trace = traceback.format_exc()
+    if len(trace) > EXECUTE_TRACE_LIMIT:
+        trace = trace[:EXECUTE_TRACE_LIMIT - 1] + "…"
+    message = str(error)
+    if len(message) > EXECUTE_TRACE_LIMIT:
+        message = message[:EXECUTE_TRACE_LIMIT - 1] + "…"
+    return json.dumps({
+        "exception_type": type(error).__name__,
+        "message": message,
+        "traceback": trace,
+        "output": clip_execute_output(output),
+    }, ensure_ascii=False)
+
+
+def take_json_commands(buffer: bytes) -> tuple[list, bytes, bool]:
+    """Несколько JSON-команд из буфера. Третье значение — буфер уже не починить."""
+    try:
+        text = buffer.decode("utf-8")
+    except UnicodeDecodeError as error:
+        if error.start >= max(0, len(buffer) - 3):
+            return [], buffer, False
+        return [], b"", True
+    decoder = json.JSONDecoder()
+    commands = []
+    index = 0
+    length = len(text)
+    while index < length:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as error:
+            if error.pos >= length:
+                return commands, text[index:].encode("utf-8"), False
+            return [], b"", True
+        if not isinstance(value, dict):
+            return [], b"", True
+        commands.append(value)
+        index = end
+    return commands, b"", False
 
 
 def scene_info_payload(name, objects) -> dict:
