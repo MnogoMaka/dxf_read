@@ -184,7 +184,6 @@ class CancelTests(unittest.TestCase):
         self.assertFalse(scene_chat.command_allowed(3, now - 121))
         scene_chat._JOB["active"] = False
 
-    @unittest.skip("этап 2.4")
     def test_job_is_abandoned_after_stall(self) -> None:
         scene = _Scene()
         _bind(scene)

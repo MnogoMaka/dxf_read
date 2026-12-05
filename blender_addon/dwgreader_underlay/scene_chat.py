@@ -29,6 +29,8 @@ MAX_ROUNDS = 12
 MAX_TOOL_FAILURES = 4
 MAX_SAME_FAILURE = 2
 COMMAND_MAX_AGE = 120.0
+JOB_STALL_SECONDS = 900.0
+_STALL_TEXT = "Ответ прерван: задание зависло."
 MAX_MESSAGES = 30
 MAX_CHATS = 40
 TOOL_TEXT_LIMIT = 8000
@@ -1149,6 +1151,9 @@ def begin_job(scene) -> int:
     _JOB["file_gen"] = int(_FILE_GEN["value"])
     _JOB["chat_id"] = str(getattr(scene, "dwgreader_chat_id", "") or "")
     _JOB["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    now = time.monotonic()
+    _JOB["started_at"] = now
+    _JOB["beat"] = now
     _OBSERVED["scene_key"] = _JOB["scene_key"]
     _OBSERVED["filepath"] = _JOB["filepath"]
     _OBSERVED["stamp"] = None
@@ -1259,6 +1264,40 @@ def _tool_guard() -> dict:
     }
 
 
+def _beat() -> None:
+    _JOB["beat"] = time.monotonic()
+
+
+def _job_stalled() -> bool:
+    if not _JOB.get("active") or _JOB.get("done"):
+        return False
+    try:
+        beat = float(_JOB.get("beat") or 0.0)
+    except (TypeError, ValueError):
+        beat = 0.0
+    # Исполняемый Python в Blender не прерывается. Пока команда идёт, порог длиннее,
+    # чтобы не снять живой ход; поздний результат после abandon_job уже не записывается.
+    limit = JOB_STALL_SECONDS + (300.0 if _TOOL_ACTIVE else 0.0)
+    return time.monotonic() - beat > limit
+
+
+def _abandon_job(scene) -> None:
+    """Снимает зависший ход. Уже исполняемый код в Blender этим не останавливается."""
+    _JOB["id"] = int(_JOB.get("id") or 0) + 1
+    _JOB["active"] = False
+    _JOB["done"] = False
+    if scene is None:
+        return
+    try:
+        scene.dwgreader_chat_busy = False
+        scene.dwgreader_status = _STALL_TEXT
+        items = load_log(scene)
+        items.append({"role": "assistant", "text": _STALL_TEXT})
+        save_log(scene, items)
+    except ReferenceError:
+        pass
+
+
 def command_allowed(job_id, issued_at) -> bool:
     """Команду ещё можно выполнять: тот же ход, он не отменён и не старше 120 с."""
     try:
@@ -1293,11 +1332,13 @@ def _run_tool(name: str, args: dict) -> tuple[str, str | None]:
         raise ChatError("Сцена изменилась. Команды остановлены, чтобы не менять другую сцену.")
     guard = _tool_guard()
     sync_seq = int(_OBSERVED.get("sync_seq") or 0)
+    _beat()
     _TOOL_ACTIVE = True
     try:
         return _dispatch_tool(name, args, guard)
     finally:
         _TOOL_ACTIVE = False
+        _beat()
         if int(_OBSERVED.get("sync_seq") or 0) == sync_seq:
             _OBSERVED["resync"] = True
 
@@ -1816,11 +1857,13 @@ def complete_turn(
     same_failures: dict[str, int] = {}
 
     def note_text(value: str) -> None:
+        _beat()
         _LIVE["text"] = value
         if on_text is not None:
             on_text(value)
 
     def note_tool(value: str) -> None:
+        _beat()
         _remember_step(value)
         if on_tool is not None:
             on_tool(value)
@@ -2292,6 +2335,9 @@ def _finish_timer():
     if scene is None:
         release_job(job_id)
         return None
+    if _job_stalled():
+        _abandon_job(scene)
+        return None
     try:
         if not _JOB.get("done"):
             _redraw_view()
@@ -2355,6 +2401,7 @@ def _worker(
     _TLS.job_id = int(job_id)
     if int(_JOB.get("id") or 0) != int(job_id) or not _JOB.get("active"):
         return
+    _beat()
     _LIVE["text"] = ""
     _LIVE["tool"] = ""
     _LIVE["tools"] = []
