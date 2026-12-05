@@ -234,7 +234,12 @@ def ensure_material(
     image = _surface_image(spec[0]) if spec else None
     if image is None:
         return _flat_material(f"MAT_{safe_name(category, 'fill')}", rgba, scene)
-    return _textured_material(f"MAT_{safe_name(texture_key, 'fill')}", rgba, image, scene)
+    material = _textured_material(f"MAT_{safe_name(texture_key, 'fill')}", rgba, image, scene)
+    try:
+        material["dwgreader_surface"] = str(texture_key)
+    except Exception:
+        pass
+    return material
 
 
 def assign_plan_uv(mesh, tile_m: float) -> None:
@@ -283,6 +288,8 @@ def apply_plan_viewport() -> None:
 
 def frame_collection(context: bpy.types.Context, root: bpy.types.Collection) -> None:
     """Кадр вида без bpy.ops: вызов view_selected из модальной генерации оставлял скролл панели мёртвым."""
+    if getattr(bpy.app, "background", False):
+        return
     layer_objects = set(context.view_layer.objects)
     for obj in layer_objects:
         obj.select_set(False)
@@ -410,6 +417,8 @@ def frame_objects(
     others: list[bpy.types.Object] | None = None,
 ) -> None:
     """Кадр сверху на выбранный чертёж. Остальные чертежи листа скрываются в виде, не удаляются."""
+    if getattr(bpy.app, "background", False):
+        return
     layer = context.view_layer.objects
     for obj in list(layer):
         obj.select_set(False)
@@ -513,6 +522,7 @@ def build(
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     root_name = str(root_name or payload.get("root_collection") or ROOT_NAME)
     origin = payload.get("origin") or [0.0, 0.0]
+    _MATERIAL_CACHE.clear()
     root = reset_root(root_name, scene) if clear_existing else _link_new_root(root_name, scene)
     root["dxf_source"] = str(payload.get("source") or "")
     root["origin_x"] = float(origin[0])
@@ -524,7 +534,11 @@ def build(
 
     used_names: set[str] = set()
     built = 0
+    from dxf_read.building_contract import building_admission, visible_in_underlay
+
     for index, layer in enumerate(payload.get("layers") or []):
+        if not visible_in_underlay(layer):
+            continue
         dxf_layer = str(layer.get("dxf_layer") or f"layer_{index}")
         category = str(layer.get("category") or "pavement")
         color = layer.get("color") or [0.55, 0.55, 0.55]
@@ -544,7 +558,7 @@ def build(
         parts = layer_parts(layer, vertices, faces, split_mode, part_gap_m)
         texture_key = surface_texture_key(layer.get("texture"))
         material = ensure_material(category, color, texture_key, scene)
-        textured = texture_key is not None and material.name == f"MAT_{safe_name(texture_key, 'fill')}"
+        textured = texture_key is not None and str(material.get("dwgreader_surface") or "") == texture_key
         tile_m = SURFACE_TEXTURES[texture_key][1] if textured else None
         rgb = (list(color) + [0.55, 0.55, 0.55])[:3]
         color_rgba = (float(rgb[0]), float(rgb[1]), float(rgb[2]), 1.0)
@@ -561,6 +575,12 @@ def build(
             obj.color = color_rgba
             obj["dxf_layer"] = dxf_layer
             obj["category"] = category
+            decision = building_admission(layer.get("building_role"), category)
+            if decision == "foundation":
+                obj["building_role"] = "footprint"
+            elif decision == "legacy":
+                obj["building_role"] = "legacy"
+                obj["dwgreader_rebuild_hint"] = "Перестройте подложку: роль пятна не указана"
             if texture_key:
                 obj["texture"] = texture_key
             obj["part"] = part_index
@@ -573,12 +593,14 @@ def build(
             obj.lock_scale = (True, True, True)
             built += 1
 
-    apply_plan_viewport()
-    relax_view_clip(bpy.context)
-    try:
-        frame_collection(bpy.context, root)
-    except Exception:
-        pass
+    if not getattr(bpy.app, "background", False):
+        apply_plan_viewport()
+        relax_view_clip(bpy.context)
+        try:
+            frame_collection(bpy.context, root)
+        except Exception:
+            pass
+    _MATERIAL_CACHE.clear()
     return built
 
 
@@ -716,7 +738,7 @@ def _object_linked_in_scene(obj, scene) -> bool:
     for collection in _collection_tree(master):
         objects = getattr(collection, "objects", ())
         try:
-            if obj in objects:
+            if any(item == obj for item in objects):
                 return True
         except TypeError:
             continue
@@ -760,21 +782,34 @@ def _material_elsewhere(material, scene) -> bool:
                 materials = getattr(data, "materials", None)
                 if not materials:
                     continue
-                try:
-                    if material in materials:
-                        return True
-                except TypeError:
-                    continue
+                for slot in materials:
+                    try:
+                        if slot is not None and slot == material:
+                            return True
+                    except (ReferenceError, TypeError):
+                        continue
     return False
+
+
+_MATERIAL_CACHE: dict = {}
 
 
 def _material_for_edit(name: str, scene=None):
     scene = resolve_scene(scene)
+    key = (name, id(scene))
+    cached = _MATERIAL_CACHE.get(key)
+    if cached is not None:
+        try:
+            _ = cached.name
+            return cached
+        except ReferenceError:
+            _MATERIAL_CACHE.pop(key, None)
     material = bpy.data.materials.get(name)
     if material is None:
-        return bpy.data.materials.new(name)
-    if scene is not None and _material_elsewhere(material, scene):
-        return bpy.data.materials.new(name)
+        material = bpy.data.materials.new(name)
+    elif scene is not None and _material_elsewhere(material, scene):
+        material = bpy.data.materials.new(name)
+    _MATERIAL_CACHE[key] = material
     return material
 
 
@@ -805,7 +840,7 @@ def _unlink_object_from_exclusive(obj, scene) -> None:
         if _linked_elsewhere(collection, scene):
             continue
         try:
-            if obj in collection.objects:
+            if any(item == obj for item in collection.objects):
                 collection.objects.unlink(obj)
         except (ReferenceError, TypeError):
             continue
@@ -1252,6 +1287,48 @@ def discard_parked(parked: list, scene=None) -> None:
     _discard_parked(parked, scene)
 
 
+def discard_orphan_underlay(root_name: str) -> None:
+    """Сцена удалена: убирает только свежую подложку попытки, не входящую ни в одну сцену."""
+    _MATERIAL_CACHE.clear()
+    for collection in list(bpy.data.collections):
+        try:
+            fresh = collection.get(_BUILD_ROOT_KEY) == root_name and _PARK_KEY not in collection.keys()
+        except ReferenceError:
+            continue
+        if not fresh or _in_any_scene(collection):
+            continue
+        try:
+            unlink_tree(collection, None)
+            _remove_collection(collection, None)
+        except ReferenceError:
+            continue
+
+
+def drop_attempt_placement_roots(scene, keep: set[str], placement_root: str) -> None:
+    """Удаляет только новые корневые коллекции расстановки этой попытки."""
+    master = getattr(scene, "collection", None) if scene is not None else None
+    if master is None:
+        return
+    token = _scene_token(scene)
+    for child in list(master.children):
+        try:
+            pointer = str(int(child.as_pointer()))
+            name = child.name
+            owner = str(child.get(_OWNER_KEY) or "")
+        except ReferenceError:
+            continue
+        if pointer in keep:
+            continue
+        if name != placement_root and not name.startswith(f"{placement_root}."):
+            continue
+        if owner and owner != token:
+            continue
+        try:
+            release_tree(child, scene)
+        except ReferenceError:
+            continue
+
+
 def _discard_fresh_underlay(root_name: str, scene=None) -> None:
     scene = resolve_scene(scene)
     for collection in list(bpy.data.collections):
@@ -1277,10 +1354,13 @@ def _socket_value(value):
         return value
 
 
-def _snapshot_materials() -> dict[str, tuple]:
+def _snapshot_materials(scene=None) -> dict[str, tuple]:
+    scene = resolve_scene(scene)
     saved: dict[str, tuple] = {}
     for material in list(bpy.data.materials):
         try:
+            if scene is not None and _material_elsewhere(material, scene):
+                continue
             principled = _shader_node(material.node_tree, "BSDF_PRINCIPLED")
             inputs = {}
             if principled is not None:
@@ -1308,11 +1388,15 @@ def _restore_materials(saved: dict[str, tuple]) -> None:
                 principled.inputs[key].default_value = value
 
 
-def _remove_unused_materials_except(kept: set[str]) -> None:
+def _remove_attempt_materials(existing: set[str]) -> None:
+    """Убирает только материалы, созданные этой попыткой и никем не используемые."""
     for material in list(bpy.data.materials):
-        if material.name in kept or getattr(material, "users", 1) != 0:
+        try:
+            if str(int(material.as_pointer())) in existing or getattr(material, "users", 1) != 0:
+                continue
+            bpy.data.materials.remove(material)
+        except ReferenceError:
             continue
-        bpy.data.materials.remove(material)
 
 
 def _claim_root_name(root_name: str, scene=None) -> None:
@@ -1350,11 +1434,13 @@ def _claim_root_name(root_name: str, scene=None) -> None:
         pass
 
 
-def _rollback_underlay(root_name: str, parked: list, materials: dict[str, tuple], scene=None) -> None:
+def _rollback_underlay(root_name: str, parked: list, materials: dict[str, tuple], scene=None, existing_materials: set[str] | None = None) -> None:
     scene = resolve_scene(scene)
+    _MATERIAL_CACHE.clear()
     _discard_fresh_underlay(root_name, scene)
     _update_view()
-    _remove_unused_materials_except(set(materials))
+    if existing_materials is not None:
+        _remove_attempt_materials(existing_materials)
     _restore_materials(materials)
     _unpark(parked, scene)
     clear_sheet_cache()
@@ -1364,16 +1450,18 @@ def _rollback_underlay(root_name: str, parked: list, materials: dict[str, tuple]
 class UnderlaySwap:
     """Подмена подложки фиксируется только вызовом commit. Ошибка вызывает rollback."""
 
-    def __init__(self, root_name: str, parked: list, materials: dict[str, tuple], scene) -> None:
+    def __init__(self, root_name: str, parked: list, materials: dict[str, tuple], scene, existing_materials: set[str] | None = None) -> None:
         self.root_name = root_name
         self.parked = parked
         self.materials = materials
         self.scene = scene
+        self.existing_materials = existing_materials
         self.done = False
 
     def commit(self) -> None:
         if self.done:
             return
+        _MATERIAL_CACHE.clear()
         _discard_parked(self.parked, self.scene)
         _claim_root_name(self.root_name, self.scene)
         clear_sheet_cache()
@@ -1383,7 +1471,7 @@ class UnderlaySwap:
     def rollback(self) -> None:
         if self.done:
             return
-        _rollback_underlay(self.root_name, self.parked, self.materials, self.scene)
+        _rollback_underlay(self.root_name, self.parked, self.materials, self.scene, self.existing_materials)
         self.done = True
 
 
@@ -1398,7 +1486,13 @@ def stage_underlay(
     payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
     root_name = str(payload.get("root_collection") or ROOT_NAME)
     scene = resolve_scene(scene)
-    materials = _snapshot_materials()
+    materials = _snapshot_materials(scene)
+    existing_materials = set()
+    for material in list(bpy.data.materials):
+        try:
+            existing_materials.add(str(int(material.as_pointer())))
+        except ReferenceError:
+            continue
     parked: list = []
     try:
         clear_sheet_cache()
@@ -1413,9 +1507,9 @@ def stage_underlay(
             clear_existing=False,
         )
     except Exception:
-        _rollback_underlay(root_name, parked, materials, scene)
+        _rollback_underlay(root_name, parked, materials, scene, existing_materials)
         raise
-    return count, UnderlaySwap(root_name, parked, materials, scene)
+    return count, UnderlaySwap(root_name, parked, materials, scene, existing_materials)
 
 
 def commit_underlay(

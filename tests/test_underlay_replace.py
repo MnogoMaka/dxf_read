@@ -85,7 +85,16 @@ class Block:
 
 
 class Mesh(Block):
-    pass
+    def __init__(self, library, name: str) -> None:
+        super().__init__(library, name)
+        self.materials: list = []
+
+    def from_pydata(self, vertices, _edges, faces) -> None:
+        self.vertices = vertices
+        self.faces = faces
+
+    def update(self) -> None:
+        return None
 
 
 class CollectionBlock(Block):
@@ -544,6 +553,89 @@ class ReplaceTests(unittest.TestCase):
         self.assertIsNot(edited, material)
         self.assertEqual(tuple(material.diffuse_color), (0.1, 0.2, 0.3, 1.0))
         self.assertEqual(base.default_value, (0.1, 0.2, 0.3, 1.0))
+
+    def test_detail_and_part_json_do_not_become_meshes(self) -> None:
+        scene = self._scene()
+        triangle = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+        self.json_path.write_text(json.dumps({
+            "root_collection": "SITE_UNDERLAY",
+            "layers": [
+                {"dxf_layer": "1 ГП_Штриховки_АР", "category": "building", "building_role": "footprint", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "A-HATCH-WALL", "category": "building", "building_role": "detail", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Внутреннее заполнение", "category": "building", "building_role": "part", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Газон", "category": "green", "vertices": triangle, "faces": [[0, 1, 2]]},
+            ],
+        }), encoding="utf-8")
+        bpy.app = types.SimpleNamespace(background=True)
+        build_scene.build(self.json_path, scene=scene)
+        layers = {str(obj.get("dxf_layer")) for obj in bpy.data.objects}
+        self.assertIn("1 ГП_Штриховки_АР", layers)
+        self.assertIn("Газон", layers)
+        self.assertNotIn("A-HATCH-WALL", layers)
+        self.assertNotIn("Внутреннее заполнение", layers)
+
+    def test_split_modes_keep_details_out_and_counts_match(self) -> None:
+        scene = self._scene()
+        triangle = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+        self.json_path.write_text(json.dumps({
+            "root_collection": "SITE_UNDERLAY",
+            "layers": [
+                {
+                    "dxf_layer": "Здание", "category": "building", "building_role": "footprint",
+                    "vertices": triangle, "faces": [[0, 1, 2]],
+                    "polygon_faces": [1], "polygon_areas": [2.0],
+                },
+                {"dxf_layer": "A-HATCH-WALL", "category": "building", "building_role": "detail", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Внутреннее заполнение", "category": "building", "building_role": "part", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Старый дом", "category": "building", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Газон", "category": "green", "vertices": triangle, "faces": [[0, 1, 2]]},
+            ],
+        }), encoding="utf-8")
+        bpy.app = types.SimpleNamespace(background=True)
+        for mode in ("layer", "polygon", "gap"):
+            build_scene.build(self.json_path, split_mode=mode, scene=scene)
+            by_layer = {str(obj.get("dxf_layer")): obj for obj in bpy.data.objects}
+            self.assertEqual(set(by_layer), {"Здание", "Старый дом", "Газон"})
+            house = by_layer["Здание"]
+            self.assertEqual(house.get("building_role"), "footprint")
+            self.assertEqual(sum(house["polygon_face_counts"]), len(house.data.faces))
+            self.assertAlmostEqual(sum(house["polygon_areas"]), 2.0, places=3)
+            legacy = by_layer["Старый дом"]
+            self.assertEqual(legacy.get("building_role"), "legacy")
+            self.assertIn("Перестройте подложку", str(legacy.get("dwgreader_rebuild_hint")))
+
+    def test_repeat_import_keeps_a_user_wall_and_the_other_scene(self) -> None:
+        scene = self._scene("A")
+        other = self._scene("B")
+        other_root = bpy.data.collections.new("SITE_UNDERLAY")
+        other_root.marker = "other"
+        other_house = bpy.data.objects.new("OtherHouse")
+        other_house.marker = "other"
+        other_root.objects.link(other_house)
+        other.collection.children.link(other_root)
+        notes = bpy.data.collections.new("Notes")
+        user_wall = bpy.data.objects.new("Стена")
+        user_wall["dxf_layer"] = "стена"
+        user_wall.marker = "user"
+        notes.objects.link(user_wall)
+        scene.collection.children.link(notes)
+        triangle = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+        self.json_path.write_text(json.dumps({
+            "root_collection": "SITE_UNDERLAY",
+            "layers": [
+                {"dxf_layer": "Здание", "category": "building", "building_role": "footprint", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "A-HATCH-WALL", "category": "building", "building_role": "detail", "vertices": triangle, "faces": [[0, 1, 2]]},
+            ],
+        }), encoding="utf-8")
+        bpy.app = types.SimpleNamespace(background=True)
+        build_scene.commit_underlay(self.json_path, scene=scene)
+        build_scene.commit_underlay(self.json_path, scene=scene)
+        self.assertIn(user_wall, list(bpy.data.objects))
+        self.assertEqual(user_wall.marker, "user")
+        self.assertIn(other_root, list(other.collection.children))
+        self.assertEqual(other_house.marker, "other")
+        self.assertFalse(any(str(obj.get("dxf_layer")) == "A-HATCH-WALL" for obj in bpy.data.objects))
+        self.assertTrue(any(str(obj.get("dxf_layer")) == "Здание" for obj in bpy.data.objects))
 
 
 if __name__ == "__main__":

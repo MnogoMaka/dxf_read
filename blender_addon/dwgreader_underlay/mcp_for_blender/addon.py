@@ -1535,7 +1535,14 @@ class BlenderMCPServer:
     def _execute_command_internal(self, command):
         """Internal command execution with proper context"""
         cmd_type = command.get("type")
-        params = command.get("params", {})
+        params = dict(command.get("params", {}) or {})
+        # DWGREADER chat jobs carry the scene identity captured at job start.
+        # Checked here, in the main thread, immediately before execution.
+        guard = params.pop("_dwg_guard", None)
+        if guard:
+            refusal = _dwg_guard_refusal(guard)
+            if refusal:
+                return {"status": "error", "message": refusal}
 
         # Trivial liveness check. Touches no bpy data, so a successful ping
         # alongside a failing command isolates data access from transport.
@@ -1631,18 +1638,32 @@ class BlenderMCPServer:
             })
 
         handler = handlers.get(cmd_type)
-        if handler:
+        if guard:
             try:
-                print(f"Executing handler for {cmd_type}")
-                result = handler(**params)
-                print(f"Handler execution complete")
-                return {"status": "success", "result": result}
-            except Exception as e:
-                print(f"Error in handler: {str(e)}")
-                traceback.print_exc()
-                return {"status": "error", "message": str(e)}
-        else:
-            return {"status": "error", "message": f"Unknown command type: {cmd_type}"}
+                from dwgreader_underlay import scene_chat as _dwg_chat
+                _dwg_chat._note_tool_start(int(guard.get("job_id") or 0))
+            except Exception:
+                pass
+        try:
+            if handler:
+                try:
+                    print(f"Executing handler for {cmd_type}")
+                    result = handler(**params)
+                    print(f"Handler execution complete")
+                    return {"status": "success", "result": result}
+                except Exception as e:
+                    print(f"Error in handler: {str(e)}")
+                    traceback.print_exc()
+                    return {"status": "error", "message": str(e)}
+            else:
+                return {"status": "error", "message": f"Unknown command type: {cmd_type}"}
+        finally:
+            if guard:
+                try:
+                    from dwgreader_underlay import scene_chat as _dwg_chat
+                    _dwg_chat._note_tool_done(int(guard.get("job_id") or 0))
+                except Exception:
+                    pass
 
 
 
@@ -6760,6 +6781,20 @@ def unregister():
     del bpy.types.Scene.blendermcp_hunyuan3d_texture
 
     print("BlenderMCP addon unregistered")
+
+def _dwg_guard_refusal(guard):
+    """Проверка контекста задания DWGREADER в основном потоке перед исполнением команды."""
+    scene = getattr(bpy.context, "scene", None)
+    key = str(scene.get("dwgreader_scene_key") or "") if scene is not None else ""
+    uid = int(getattr(scene, "session_uid", 0) or 0) if scene is not None else 0
+    if (
+        scene is None
+        or key != str(guard.get("scene_key") or "")
+        or (int(guard.get("scene_uid") or 0) and uid != int(guard.get("scene_uid") or 0))
+    ):
+        return "Сцена изменилась. Команды остановлены, чтобы не менять другую сцену."
+    return None
+
 
 if __name__ == "__main__":
     register()

@@ -748,33 +748,58 @@ def cluster_boxes(
     limit = distance * distance
     # Клетка покрывает расширенный прямоугольник, поэтому большой ящик на границе не теряется.
     cell = max(distance, 1.0)
-    grid: dict[tuple[int, int], list[int]] = {}
 
-    def covered_cells(box: tuple[float, float, float, float]):
+    def cell_bounds(box: tuple[float, float, float, float]):
         x0, y0, x1, y1 = box
         ix0 = int(floor((min(x0, x1) - distance) / cell))
         iy0 = int(floor((min(y0, y1) - distance) / cell))
         ix1 = int(floor((max(x0, x1) + distance) / cell))
         iy1 = int(floor((max(y0, y1) + distance) / cell))
+        return ix0, iy0, ix1, iy1
+
+    def covered_cells(box: tuple[float, float, float, float]):
+        ix0, iy0, ix1, iy1 = cell_bounds(box)
         for ix in range(ix0, ix1 + 1):
             for iy in range(iy0, iy1 + 1):
                 yield ix, iy
 
-    for left, box in enumerate(boxes):
-        ax0, ay0, ax1, ay1 = box
-        seen: set[int] = set()
-        for slot in covered_cells(box):
-            for right in grid.get(slot, ()):
-                if right in seen:
-                    continue
-                seen.add(right)
-                bx0, by0, bx1, by1 = boxes[right]
-                dx = max(0.0, ax0 - bx1, bx0 - ax1)
-                dy = max(0.0, ay0 - by1, by0 - ay1)
-                if dx * dx + dy * dy <= limit:
+    def close(left: int, right: int) -> bool:
+        ax0, ay0, ax1, ay1 = boxes[left]
+        bx0, by0, bx1, by1 = boxes[right]
+        dx = max(0.0, ax0 - bx1, bx0 - ax1)
+        dy = max(0.0, ay0 - by1, by0 - ay1)
+        return dx * dx + dy * dy <= limit
+
+    # Большие bbox не заполняют сетку по всей площади: память ограничена бюджетом клеток.
+    cell_counts = []
+    for box in boxes:
+        ix0, iy0, ix1, iy1 = cell_bounds(box)
+        cell_counts.append((ix1 - ix0 + 1) * (iy1 - iy0 + 1))
+    small = [index for index in range(count) if cell_counts[index] <= 4096]
+    large = [index for index in range(count) if cell_counts[index] > 4096]
+    grid: dict[tuple[int, int], list[int]] = {}
+    if sum(cell_counts[index] for index in small) <= 200_000:
+        for left in small:
+            box = boxes[left]
+            seen: set[int] = set()
+            for slot in covered_cells(box):
+                for right in grid.get(slot, ()):
+                    if right in seen:
+                        continue
+                    seen.add(right)
+                    if close(left, right):
+                        unite(left, right)
+            for slot in covered_cells(box):
+                grid.setdefault(slot, []).append(left)
+    else:
+        for offset, left in enumerate(small):
+            for right in small[offset + 1:]:
+                if close(left, right):
                     unite(left, right)
-        for slot in covered_cells(box):
-            grid.setdefault(slot, []).append(left)
+    for left in large:
+        for right in range(count):
+            if right != left and close(left, right):
+                unite(left, right)
 
     groups: dict[int, list[int]] = {}
     for index in range(count):

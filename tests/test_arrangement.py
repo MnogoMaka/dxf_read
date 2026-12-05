@@ -274,7 +274,10 @@ def _areas(pieces: list[HatchPiece], cut: bool, omit: bool = False) -> dict[str,
     settings = PipelineSettings(cut_vegetation=cut, omit_symbols=omit)
     with use_settings(settings):
         arranged = arrange_hatch_faces_by_layer(pieces)
-    return {layer: float(geometry.area) for geometry, _category, layer in arranged}
+        areas: dict[str, float] = {}
+        for item in arranged:
+            areas[item[2]] = areas.get(item[2], 0.0) + float(item[0].area)
+        return areas
 
 
 class SymbolCutoutTests(unittest.TestCase):

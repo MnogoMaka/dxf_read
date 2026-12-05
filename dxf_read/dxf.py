@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -28,7 +28,7 @@ from ezdxf import bbox as ezbbox
 from ezdxf import path as ezpath
 from ezdxf.document import Drawing
 from ezdxf.entities import DXFEntity, Insert
-from shapely.geometry import LineString, Polygon as ShapelyPolygon
+from shapely.geometry import GeometryCollection, LineString, Polygon as ShapelyPolygon
 from shapely.geometry.base import BaseGeometry
 from shapely.geometry.polygon import orient
 from shapely.ops import polygonize, unary_union
@@ -1582,6 +1582,7 @@ class HatchPiece:
     holes: list[list[tuple[float, float, float]]] = field(default_factory=list)
     handle: str = ""
     block_path: tuple[str, ...] = ()
+    host_id: str = ""
 
     @property
     def from_block(self) -> bool:
@@ -1635,6 +1636,7 @@ def extract_classified_hatches(
         layer: str,
         category: str,
         block_path: tuple[str, ...],
+        host_id: str,
     ) -> None:
         handle = str(entity.dxf.get("handle", "") or "")
         for outer, holes in _fill_rings(entity, scale):
@@ -1645,6 +1647,7 @@ def extract_classified_hatches(
                 holes=holes,
                 handle=handle,
                 block_path=block_path,
+                host_id=host_id,
             ))
 
     def consider(
@@ -1652,11 +1655,12 @@ def extract_classified_hatches(
         layer: str,
         chosen: str | None,
         block_path: tuple[str, ...],
+        host_id: str,
     ) -> None:
         entity_type = entity.dxftype()
         if entity_type in FILL_TYPES:
             if chosen:
-                emit(entity, layer, chosen, block_path)
+                emit(entity, layer, chosen, block_path, host_id)
             elif (
                 is_generic_block_layer(layer)
                 and not is_junk_layer(layer)
@@ -1667,15 +1671,15 @@ def extract_classified_hatches(
         if chosen is None:
             return
         if entity_type in QUAD_TYPES:
-            emit(entity, layer, chosen, block_path)
+            emit(entity, layer, chosen, block_path, host_id)
             return
         if entity_type in {"LWPOLYLINE", "POLYLINE"} and is_area_polyline_layer(layer):
-            emit(entity, layer, chosen, block_path)
+            emit(entity, layer, chosen, block_path, host_id)
 
     for entity in document.modelspace():
         layer = str(entity.dxf.layer)
         category = category_of(layer)
-        consider(entity, layer, category, ())
+        consider(entity, layer, category, (), "")
 
         if not include_blocks or not isinstance(entity, Insert):
             continue
@@ -1689,7 +1693,8 @@ def extract_classified_hatches(
                 and not is_junk_layer(child_layer)
             ):
                 chosen = category
-            consider(child, child_layer, chosen, block_path)
+            host_id = str(entity.dxf.get("handle", "") or "")
+            consider(child, child_layer, chosen, block_path, host_id)
 
     _assign_generic_fills_to_buildings(pieces, orphans, scale)
     return pieces
@@ -2024,28 +2029,22 @@ def _assign_orphan_rings(
         nearby_idx = [int(index) for index in tree.query(probe)]
         if not nearby_idx:
             continue
-        nearby = [building_polys[index] for index in nearby_idx]
-        try:
-            hull = unary_union(nearby).convex_hull
-        except Exception:
-            continue
-        if hull.is_empty or hull.area <= 0:
-            continue
-        if geom.area > hull.area * 2:
-            continue
-        try:
-            inside = hull.contains(centroid) or hull.covers(centroid)
-        except Exception:
-            continue
-        if not inside:
-            continue
-        host_layer = building_layers[nearby_idx[0]]
+        host_layer = ""
         best = None
         for index in nearby_idx:
-            distance = building_polys[index].distance(centroid)
+            polygon = building_polys[index]
+            try:
+                inside = polygon.covers(centroid) or polygon.contains(centroid)
+            except Exception:
+                continue
+            if not inside:
+                continue
+            distance = polygon.distance(centroid)
             if best is None or distance < best:
                 best = distance
                 host_layer = building_layers[index]
+        if best is None:
+            continue
         pieces.append(HatchPiece(
             category="building",
             layer=host_layer,
@@ -2338,9 +2337,7 @@ def _without_symbol_holes(pieces: Sequence[HatchPiece]) -> list[HatchPiece]:
         if len(kept) == len(piece.holes):
             cleaned.append(piece)
             continue
-        cleaned.append(HatchPiece(
-            piece.category, piece.layer, piece.vertices, kept, piece.handle, piece.block_path,
-        ))
+        cleaned.append(replace(piece, holes=kept))
     return cleaned
 
 
@@ -2354,9 +2351,7 @@ def _prepare_ground_pieces(pieces: Sequence[HatchPiece]) -> list[HatchPiece]:
         if category == piece.category:
             prepared.append(piece)
             continue
-        prepared.append(HatchPiece(
-            category, piece.layer, piece.vertices, piece.holes, piece.handle, piece.block_path,
-        ))
+        prepared.append(replace(piece, category=category))
     return prepared
 
 
@@ -2399,54 +2394,259 @@ def arrange_hatch_faces_by_layer(
     return _merge_arranged([*arranged, *extra])
 
 
+def _source_id(piece: HatchPiece, index: int) -> str:
+    """Пустой handle не становится общим идентификатором разных полигонов."""
+    anchor = "na"
+    if piece.vertices:
+        anchor = f"{round(float(piece.vertices[0][0]), 4)}_{round(float(piece.vertices[0][1]), 4)}"
+    return f"{piece.host_id or '-'}|{piece.layer}|{piece.handle or 'nohandle'}|{anchor}|poly:{index}"
+
+
+def _detail_hint(layer: str) -> bool:
+    """Подсказка архитектурной части, не общее правило для любого имени слоя."""
+    folded = layer.casefold()
+    return (
+        "hatch-wall" in folded
+        or "стен" in folded
+        or "внутреннее заполнение" in folded
+        or "нависающ" in folded
+        or "крыльц" in folded
+        or "лестниц" in folded
+        or "навес" in folded
+    )
+
+
+def _cover_ratio(container: BaseGeometry, inner: BaseGeometry) -> float:
+    if inner.area <= 0:
+        return 0.0
+    try:
+        return float(container.intersection(inner).area) / float(inner.area)
+    except Exception:
+        return 0.0
+
+
+def _building_polygon_roles(
+    pieces: Sequence[HatchPiece],
+) -> list[tuple[ShapelyPolygon, HatchPiece, str, str]]:
+    """Пятно, деталь внутри него или выступающая часть. Размер сам по себе роль не даёт."""
+    minimum = config.settings().min_arrangement_area_m2
+    records: list[tuple[ShapelyPolygon, HatchPiece, str, str]] = []
+    for piece in pieces:
+        if piece.category != "building":
+            continue
+        for index, polygon in enumerate(_piece_polygons(piece)):
+            if polygon.area >= minimum:
+                records.append((polygon, piece, _source_id(piece, index), "footprint"))
+    if not records:
+        return []
+    _building_polygon_roles.conflicts = []
+    _building_polygon_roles.undefined = []
+    tree = STRtree([polygon for polygon, _piece, _sid, _role in records])
+    resolved: list[tuple[ShapelyPolygon, HatchPiece, str, str]] = []
+    for index, (polygon, piece, source, _role) in enumerate(records):
+        same_host: list[tuple[str, float]] = []
+        foreign: list[tuple[str, float]] = []
+        contained = False
+        for other_index in tree.query(polygon.buffer(0.01)):
+            other_index = int(other_index)
+            if other_index == index:
+                continue
+            other, other_piece, other_source, _other_role = records[other_index]
+            if _detail_hint(other_piece.layer):
+                continue
+            forward = _cover_ratio(other, polygon)
+            backward = _cover_ratio(polygon, other)
+            same = bool(piece.host_id) and other_piece.host_id == piece.host_id
+            if not _detail_hint(piece.layer):
+                if not same:
+                    continue
+                if forward >= 0.9 and backward < 0.9:
+                    contained = True
+                elif forward >= 0.9 and backward >= 0.9 and other_source < source:
+                    contained = True
+                continue
+            touches = forward > 0 or polygon.distance(other) <= 1e-6
+            if same and touches:
+                same_host.append((other_source, forward))
+            elif forward >= 0.9:
+                foreign.append((other_source, forward))
+        if not _detail_hint(piece.layer):
+            role = "detail" if contained else "footprint"
+        else:
+            same_ids = sorted({item[0] for item in same_host})
+            foreign_ids = sorted({item[0] for item in foreign})
+            if len(same_ids) == 1:
+                ratio = max(item[1] for item in same_host if item[0] == same_ids[0])
+                role = "detail" if ratio >= 0.9 else "part"
+            elif len(same_ids) > 1:
+                role = "part"
+                _building_polygon_roles.conflicts.append({"source": source, "candidates": same_ids})
+            elif len(foreign_ids) == 1:
+                role = "detail"
+            elif len(foreign_ids) > 1:
+                role = "part"
+                _building_polygon_roles.conflicts.append({"source": source, "candidates": foreign_ids})
+            else:
+                role = "part"
+                host_has_footprint = any(
+                    not _detail_hint(other_piece.layer)
+                    and bool(piece.host_id)
+                    and other_piece.host_id == piece.host_id
+                    for _polygon, other_piece, _other_source, _other_role in records
+                )
+                if not host_has_footprint:
+                    _building_polygon_roles.undefined.append({
+                        "source": source,
+                        "message": "Опорный контур не определён",
+                    })
+        resolved.append((polygon, piece, source, role))
+    return resolved
+
+
+def _as_collection(geometries: Sequence[BaseGeometry]) -> BaseGeometry:
+    parts: list[ShapelyPolygon] = []
+    for geometry in geometries:
+        parts.extend(_iter_shapely_polygons(geometry))
+    if not parts:
+        return unary_union(list(geometries))
+    if len(parts) == 1:
+        return parts[0]
+    return GeometryCollection(parts)
+
+
 def _merge_arranged(
-    items: Sequence[tuple[BaseGeometry, str, str]],
-) -> list[tuple[BaseGeometry, str, str]]:
-    merged: dict[str, list[BaseGeometry]] = {}
-    category_of: dict[str, str] = {}
-    for geometry, category, layer in items:
-        merged.setdefault(layer, []).append(geometry)
-        category_of.setdefault(layer, category)
-    return [
-        (unary_union(geoms), category_of[layer], layer)
-        for layer, geoms in merged.items()
+    items: Sequence[tuple],
+) -> list[tuple[BaseGeometry, str, str, str]]:
+    ground: dict[str, list[BaseGeometry]] = {}
+    ground_category: dict[str, str] = {}
+    buildings: dict[tuple[str, str, str], list[BaseGeometry]] = {}
+    building_category: dict[tuple[str, str, str], str] = {}
+    for item in items:
+        geometry, category, layer = item[0], item[1], item[2]
+        role = item[3] if len(item) > 3 else ""
+        source = item[4] if len(item) > 4 else ""
+        if category == "building" and role:
+            key = (layer, role, source)
+            buildings.setdefault(key, []).append(geometry)
+            building_category[key] = category
+            continue
+        ground.setdefault(layer, []).append(geometry)
+        ground_category.setdefault(layer, category)
+    merged = [
+        (unary_union(geoms), ground_category[layer], layer, "")
+        for layer, geoms in ground.items()
         if geoms
     ]
+    by_layer: dict[tuple[str, str], list[BaseGeometry]] = {}
+    for (layer, role, _source), geoms in buildings.items():
+        by_layer.setdefault((layer, role), []).append(unary_union(geoms))
+    for (layer, role), geoms in by_layer.items():
+        merged.append((_as_collection(geoms), "building", layer, role))
+    return merged
+
+
+def _background_pavement_pairs(
+    labeled: Sequence[tuple[ShapelyPolygon, str, str, str, str]],
+) -> tuple[set[tuple[str, str]], list[dict[str, str | float]]]:
+    """Газон внутри фона покрытия. Частичное пересечение только записывается."""
+    greens = [item for item in labeled if item[1] == "green"]
+    pavements = [item for item in labeled if item[1] == "pavement"]
+    pairs: set[tuple[str, str]] = set()
+    notes: list[dict[str, str | float]] = []
+    if not greens or not pavements:
+        return pairs, notes
+    tree = STRtree([item[0] for item in pavements])
+    for polygon, _category, layer, _role, source in greens:
+        for index in tree.query(polygon):
+            other, _other_category, other_layer, _other_role, other_source = pavements[int(index)]
+            ratio = _cover_ratio(other, polygon)
+            if ratio >= 0.9:
+                pairs.add((source, other_source))
+            elif ratio >= 0.1:
+                notes.append({
+                    "green": source,
+                    "green_layer": layer,
+                    "pavement": other_source,
+                    "pavement_layer": other_layer,
+                    "green_covered": round(ratio, 4),
+                })
+    return pairs, notes
+
+
+def _nested_green_keeps_face(
+    covering: Sequence[tuple[ShapelyPolygon, str, str, str, str]],
+    pairs: set[tuple[str, str]],
+) -> tuple[ShapelyPolygon, str, str, str, str] | None:
+    """Фон уступает только тому газону, который сам в нём лежит. Дорожка через газон остаётся."""
+    greens = [item for item in covering if item[1] == "green"]
+    pavements = [item for item in covering if item[1] == "pavement"]
+    if not greens or not pavements:
+        return None
+    for green in greens:
+        if any((green[4], pavement[4]) in pairs for pavement in pavements) and all(
+            (green[4], pavement[4]) in pairs for pavement in pavements
+        ):
+            return min(
+                (item for item in greens if any((item[4], pavement[4]) in pairs for pavement in pavements)),
+                key=lambda item: item[4],
+            )
+    return None
 
 
 def _arrange_piece_polygons(
     pieces: Sequence[HatchPiece],
-) -> list[tuple[BaseGeometry, str, str]]:
-    labeled: list[tuple[ShapelyPolygon, str, str]] = []
+) -> list[tuple[BaseGeometry, str, str, str]]:
+    minimum = config.settings().min_arrangement_area_m2
+    labeled: list[tuple[ShapelyPolygon, str, str, str, str]] = []
     for piece in pieces:
-        for polygon in _piece_polygons(piece):
-            if polygon.area >= config.settings().min_arrangement_area_m2:
-                labeled.append((polygon, piece.category, piece.layer))
-    if not labeled:
+        if piece.category == "building":
+            continue
+        for index, polygon in enumerate(_piece_polygons(piece)):
+            if polygon.area >= minimum:
+                labeled.append((polygon, piece.category, piece.layer, "", _source_id(piece, index)))
+    building = _building_polygon_roles(pieces)
+    undefined = list(getattr(_building_polygon_roles, "undefined", []))
+    if undefined:
+        print(f"  опорный контур не определён: {len(undefined)} частей без пятна")
+    kept_aside = [record for record in building if record[3] in {"detail", "part"}]
+    for polygon, piece, source, role in building:
+        if role in {"detail", "part"}:
+            continue
+        labeled.append((polygon, piece.category, piece.layer, role, source))
+    if not labeled and not kept_aside:
         return []
 
     lines: list[LineString] = []
-    for polygon, _category, _layer in labeled:
+    for polygon, _category, _layer, _role, _source in labeled:
         lines.append(LineString(polygon.exterior.coords))
         for interior in polygon.interiors:
             if len(interior.coords) >= 4:
                 lines.append(LineString(interior.coords))
 
     try:
-        noded = unary_union(lines)
-        faces = [face for face in polygonize(noded) if face.area >= config.settings().min_arrangement_area_m2]
+        noded = unary_union(lines) if lines else None
+        faces = [face for face in polygonize(noded) if face.area >= minimum] if noded is not None else []
     except Exception:
         faces = []
 
     if not faces:
-        return _merge_arranged([(polygon, category, layer) for polygon, category, layer in labeled])
+        fallback = [(polygon, category, layer, role, source) for polygon, category, layer, role, source in labeled]
+        fallback.extend(
+            (polygon, piece.category, piece.layer, role, source)
+            for polygon, piece, source, role in kept_aside
+        )
+        return _merge_arranged(fallback)
 
-    sources = [polygon for polygon, _category, _layer in labeled]
-    tree = STRtree(sources)
-    arranged: list[tuple[BaseGeometry, str, str]] = []
+    sources = [polygon for polygon, _category, _layer, _role, _source in labeled]
+    tree = STRtree(sources) if sources else None
+    background_pairs, ground_notes = _background_pavement_pairs(labeled)
+    _arrange_piece_polygons.ground_notes = ground_notes
+    arranged: list[tuple] = []
     for face in faces:
         point = face.representative_point()
-        covering: list[tuple[int, str, str]] = []
+        covering: list[tuple[ShapelyPolygon, str, str, str, str]] = []
+        if tree is None:
+            continue
         for index in tree.query(point):
             source = sources[int(index)]
             try:
@@ -2454,12 +2654,37 @@ def _arrange_piece_polygons(
             except Exception:
                 continue
             if covers:
-                category, layer = labeled[int(index)][1], labeled[int(index)][2]
-                covering.append((ARRANGEMENT_PRIORITY.get(category, 0), category, layer))
+                covering.append(labeled[int(index)])
         if not covering:
             continue
-        _priority, category, layer = max(covering, key=lambda item: item[0])
-        arranged.append((face, category, layer))
+        footprints = [item for item in covering if item[3] == "footprint"]
+        nested_green = _nested_green_keeps_face(covering, background_pairs)
+        if footprints:
+            def inside_larger(item) -> bool:
+                return any(
+                    other is not item
+                    and other[0].area > item[0].area
+                    and _cover_ratio(other[0], item[0]) >= 0.9
+                    for other in footprints
+                )
+            inner = [item for item in footprints if inside_larger(item)]
+            if inner:
+                _polygon, category, layer, role, source = min(inner, key=lambda item: (item[0].area, item[4]))
+            else:
+                _polygon, category, layer, role, source = min(footprints, key=lambda item: (-item[0].area, item[4]))
+        elif nested_green is not None:
+            _polygon, category, layer, role, source = nested_green
+        elif all(item[1] == "building" for item in covering):
+            _polygon, category, layer, role, source = min(covering, key=lambda item: item[4])
+        else:
+            _polygon, category, layer, role, source = max(
+                covering, key=lambda item: ARRANGEMENT_PRIORITY.get(item[1], 0),
+            )
+        arranged.append((face, category, layer, role, source))
+    arranged.extend(
+        (polygon, piece.category, piece.layer, role, source)
+        for polygon, piece, source, role in kept_aside
+    )
     return _merge_arranged(arranged)
 
 
@@ -2920,7 +3145,7 @@ def _textures_for_generation(path: Path, names: Sequence[str]) -> dict[str, str]
     return usable
 
 
-GEOMETRY_CACHE_VERSION = 2
+GEOMETRY_CACHE_VERSION = 3
 
 
 def _file_stamp(path: Path) -> dict[str, Any]:
@@ -2989,7 +3214,7 @@ def collect_geometry_cache(document: Drawing, source: Path) -> dict[str, Any]:
     curves: list[list[Any]] = []
     layer_names: set[str] = set()
 
-    def visit(entity: DXFEntity, layer: str, insert_layer: str) -> None:
+    def visit(entity: DXFEntity, layer: str, insert_layer: str, host_id: str) -> None:
         layer_names.add(layer)
         if insert_layer:
             layer_names.add(insert_layer)
@@ -3014,16 +3239,17 @@ def collect_geometry_cache(document: Drawing, source: Path) -> dict[str, Any]:
         for outer, holes in _fill_rings(entity, scale):
             fills.append([
                 kind, layer, insert_layer, int(solid), handle,
-                _ring_xy(outer), [_ring_xy(hole) for hole in holes],
+                _ring_xy(outer), [_ring_xy(hole) for hole in holes], host_id,
             ])
 
     for entity in document.modelspace():
         layer = str(entity.dxf.layer)
-        visit(entity, layer, "")
+        visit(entity, layer, "", "")
         if not isinstance(entity, Insert):
             continue
+        host_id = str(entity.dxf.get("handle", "") or "")
         for child, child_layer, _path in _iter_block_content(entity):
-            visit(child, child_layer, layer)
+            visit(child, child_layer, layer, host_id)
 
     return {
         "version": GEOMETRY_CACHE_VERSION,
@@ -3065,6 +3291,7 @@ def load_geometry_cache(folder: Path, source: Path) -> dict[str, Any] | None:
         print(f"Сохранённый разбор не читается: {error}")
         return None
     if payload.get("version") != GEOMETRY_CACHE_VERSION:
+        print("Сохранённый разбор старой схемы, чертёж будет прочитан снова")
         return None
     if stamp.get("path") != current["path"] or stamp.get("mtime_ns") != current["mtime_ns"] or stamp.get("size") != current["size"]:
         return None
@@ -3116,23 +3343,27 @@ def pieces_from_cache(
         category: [name for name in names if wants(name, "curves")]
         for category, names in by_category.items()
     }
+    if payload.get("version") not in (None, GEOMETRY_CACHE_VERSION):
+        return []
     pieces: list[HatchPiece] = []
     if any(fill_groups.values()):
         category_of, _map = _category_lookup(
             fill_groups, True, None, match_leaf=False, known_layers=known,
         )
         orphan_rings: list[tuple[Any, ...]] = []
-        for kind, layer, insert_layer, _solid, handle, outer, holes in payload.get("fills") or []:
+        for row in payload.get("fills") or []:
+            kind, layer, insert_layer, _solid, handle, outer, holes = row[:7]
             stored_layer, chosen = _resolved_block_layer(str(layer), str(insert_layer or ""), category_of)
             outer_xyz = _ring_xyz(outer)
             hole_xyz = [_ring_xyz(hole) for hole in holes]
             block_path = ("block",) if insert_layer else ()
+            host_id = str(row[7]) if len(row) > 7 else str(insert_layer or "")
             if kind == "h" and chosen:
-                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path))
+                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
             elif kind == "q" and chosen:
-                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path))
+                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
             elif kind == "p" and chosen and is_area_polyline_layer(stored_layer):
-                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path))
+                pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
             elif (
                 kind == "h"
                 and not chosen
@@ -3171,7 +3402,8 @@ def pieces_from_cache(
         plant_pieces, _plant_skipped = _curve_pieces_from_segments(plants, category_of, layer_to_category)
         fill_contours: list[HatchPiece] = []
         if config.settings().contour_from_fills:
-            for kind, layer, insert_layer, _solid, handle, outer, holes in payload.get("fills") or []:
+            for row in payload.get("fills") or []:
+                kind, layer, insert_layer, _solid, handle, outer, holes = row[:7]
                 if kind not in {"h", "q"}:
                     continue
                 resolved = str(layer)
@@ -3437,14 +3669,14 @@ def export_blender_underlay(
         return {"layers": 0, "json": None, "blend": None, "skipped_frames": skipped_frames}
 
     faces = arrange_hatch_faces_by_layer(pieces)
-    geometries = [geometry for geometry, _category, _layer in faces]
+    geometries = [item[0] for item in faces]
     origin_mode = str(config.settings().origin_mode or "mass")
     if origin_mode == "zero":
         origin = (0.0, 0.0)
     elif origin_mode == "bbox":
         origin = _bbox_origin(geometries)
     else:
-        origin = _geometry_origin(geometries, [category for _geometry, category, _layer in faces])
+        origin = _geometry_origin(geometries, [item[1] for item in faces])
     scale = float(config.settings().scene_scale or 1.0)
     if scale <= 0:
         scale = 1.0
@@ -3453,8 +3685,13 @@ def export_blender_underlay(
         for name, key in (surface_textures or {}).items()
         if key in SURFACE_TEXTURE_KEYS
     }
+    from dxf_read.building_contract import visible_in_underlay
+
     layers_payload: list[dict[str, Any]] = []
-    for geometry, category, layer in sorted(faces, key=lambda item: item[2]):
+    diagnostic_buildings: list[dict[str, Any]] = []
+    for item in sorted(faces, key=lambda entry: entry[2]):
+        geometry, category, layer = item[0], item[1], item[2]
+        role = item[3] if len(item) > 3 else ""
         vertices, triangles, polygon_faces, polygon_areas = _layer_mesh(geometry, origin, scale)
         if not triangles:
             continue
@@ -3462,6 +3699,7 @@ def export_blender_underlay(
         record = {
             "dxf_layer": layer,
             "category": category,
+            "building_role": role,
             "color": list(color),
             "geometry": per_layer.get(normalize_name(layer), source_mode),
             "vertices": vertices,
@@ -3472,6 +3710,16 @@ def export_blender_underlay(
         texture = texture_by_name.get(normalize_name(layer))
         if texture:
             record["texture"] = texture
+        if category == "building" and not visible_in_underlay(record):
+            diagnostic_buildings.append({
+                "dxf_layer": layer,
+                "category": category,
+                "building_role": role,
+                "polygon_areas": polygon_areas,
+                "triangle_count": len(triangles),
+            })
+            print(f"  слой {layer!r}: роль {role or 'без роли'}, в видимую подложку не входит")
+            continue
         layers_payload.append(record)
         print(f"  слой {layer!r}: {len(vertices)} вершин, {len(triangles)} треугольников")
 
@@ -3484,6 +3732,7 @@ def export_blender_underlay(
         "origin": [round(origin[0], 4), round(origin[1], 4)],
         "root_collection": ROOT_COLLECTION,
         "layers": layers_payload,
+        "diagnostic_buildings": diagnostic_buildings,
     }
     json_output.parent.mkdir(parents=True, exist_ok=True)
     with json_output.open("w", encoding="utf-8") as file:

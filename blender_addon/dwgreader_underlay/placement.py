@@ -2048,11 +2048,12 @@ def _place_playground_on(
     return note
 
 
-def furnish_underlay(context) -> tuple[str, bool]:
+def furnish_underlay(context, should_cancel=None) -> tuple[str, bool]:
     """Деревья, площадки и дома. Второй флаг — удалось ли завершить запрошенную расстановку.
 
     Пустой чертёж без подходящих полигонов — успешный пустой результат.
     Ошибка постановки не считается успехом: вызывающий сохраняет прежнюю сцену.
+    should_cancel проверяется между фазами; один неразрывный вызов GEOS не прерывается.
     """
     scene = getattr(context, "scene", None)
     if scene is None:
@@ -2060,10 +2061,16 @@ def furnish_underlay(context) -> tuple[str, bool]:
     from .build_scene import bind_scene
 
     with bind_scene(scene):
-        return _furnish_underlay_bound(context, scene)
+        return _furnish_underlay_bound(context, scene, should_cancel)
 
 
-def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
+def _furnish_underlay_bound(context, scene, should_cancel=None) -> tuple[str, bool]:
+    def cancelled() -> bool:
+        try:
+            return bool(should_cancel()) if should_cancel is not None else False
+        except Exception:
+            return False
+
     trees_on = bool(getattr(scene, "dwgreader_auto_trees", False))
     maf_on = bool(getattr(scene, "dwgreader_auto_maf", False))
     notes: list[str] = []
@@ -2076,6 +2083,8 @@ def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
             if obj.type == "MESH" and getattr(obj, "data", None) is not None and obj.data.polygons
         ]
     if trees_on:
+        if cancelled():
+            return "отменено", False
         try:
             lawns = [obj for obj in meshes if str(obj.get("category") or "") == "green"]
             plants, used, _clamped = _plant_objects(context, lawns)
@@ -2084,6 +2093,8 @@ def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
             notes.append(f"посадки не встали: {exc}")
             ok = False
     if maf_on:
+        if cancelled():
+            return "отменено", False
         try:
             zones = [obj for obj in meshes if _playground_mesh(obj)]
             if not zones:
@@ -2094,6 +2105,8 @@ def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
                 failed = ""
                 seed_value = int(getattr(scene, "dwgreader_play_seed", 1))
                 for kind, group in _auto_playground_groups(zones, scene):
+                    if cancelled():
+                        return "отменено", False
                     group_islands = []
                     for obj in group:
                         group_islands.extend(_mesh_islands(obj, False))
@@ -2120,6 +2133,8 @@ def _furnish_underlay_bound(context, scene) -> tuple[str, bool]:
         except Exception as exc:
             notes.append(f"площадки не встали: {exc}")
             ok = False
+    if cancelled():
+        return "отменено", False
     try:
         from . import building_export
         buildings = building_export.place_auto_buildings(context)

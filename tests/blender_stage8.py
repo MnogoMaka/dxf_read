@@ -81,6 +81,7 @@ def main() -> None:
         scene_a.collection.objects.link(probe)
         bpy.context.view_layer.update()
         before = scene_changes.capture_scene(scene_a)
+        scene_changes.arm(scene_a)
         probe.rotation_euler = Euler((0.0, 0.0, 1.2))
         probe.scale = Vector((2.0, 1.0, 1.0))
         probe.location = Vector((1.0, 0.0, 0.0))
@@ -88,13 +89,10 @@ def main() -> None:
         changed = scene_changes.diff_snapshots(before, scene_changes.capture_scene(scene_a))
         if scene_changes.is_empty(changed):
             fail("translation, rotation and scale were invisible")
-        scene_changes._CHECKPOINTS["probe"] = {
-            "before": before,
-            "token": "probe",
-            "scene": scene_a,
-            "conflict": False,
-        }
-        restored = scene_changes.revert("probe", scene_a)
+        card = scene_changes.take_result(scene_a)
+        if card is None:
+            fail("transform answer produced no change card")
+        restored = scene_changes.revert(card["checkpoint"], scene_a)
         if restored.status != "ok":
             fail(f"revert status {restored.status}: {restored.note}")
         bpy.context.view_layer.update()

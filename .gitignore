@@ -11,3 +11,4 @@ output_old
 .env
 actual_node
 blender_addon/dwgreader_underlay.zip
+audit_artifacts

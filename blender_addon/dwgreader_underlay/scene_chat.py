@@ -43,8 +43,10 @@ _JOB: dict = {
 }
 _OUTGOING: list[str] = []
 _LIVE: dict = {"text": "", "tool": "", "tools": [], "summary": ""}
-_OBSERVED = {"scene_key": "", "filepath": "", "stamp": None}
+_OBSERVED = {"scene_key": "", "filepath": "", "stamp": None, "resync": False, "sync_seq": 0}
 _TOOL_ACTIVE = False
+_TLS = threading.local()
+_FILE_GEN = {"value": 0}
 _SCENE_KEY = "dwgreader_scene_key"
 _PORT = {"at": 0.0, "open": False}
 _TRANSCRIPT: list = []
@@ -881,7 +883,7 @@ def _stored_scene_key(scene) -> str:
         return str(getattr(scene, _SCENE_KEY, "") or "")
 
 
-def find_scene(key: str):
+def find_scene(key: str, uid: int = 0):
     if not key:
         return None
     try:
@@ -890,8 +892,11 @@ def find_scene(key: str):
         return None
     for scene in scenes:
         try:
-            if _stored_scene_key(scene) == key:
-                return scene
+            if _stored_scene_key(scene) != key:
+                continue
+            if uid and int(getattr(scene, "session_uid", 0) or 0) != int(uid):
+                continue
+            return scene
         except ReferenceError:
             continue
     return None
@@ -913,6 +918,8 @@ def begin_job(scene) -> int:
     _JOB["tools"] = []
     _JOB["entries"] = []
     _JOB["scene_key"] = scene_key(scene)
+    _JOB["scene_uid"] = int(getattr(scene, "session_uid", 0) or 0)
+    _JOB["file_gen"] = int(_FILE_GEN["value"])
     _JOB["chat_id"] = str(getattr(scene, "dwgreader_chat_id", "") or "")
     _JOB["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
     _OBSERVED["scene_key"] = _JOB["scene_key"]
@@ -936,9 +943,12 @@ def release_job(job_id: int) -> None:
 
 
 def _job_scene_current() -> bool:
+    """Ранний отказ в worker. Авторитетная проверка — на стороне сервера в основном потоке."""
     expected = str(_JOB.get("scene_key") or "")
     if not expected or not _JOB.get("active"):
         return True
+    if int(_FILE_GEN["value"]) != int(_JOB.get("file_gen") or 0):
+        return False
     filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
     if filepath != str(_JOB.get("filepath") or ""):
         return False
@@ -958,6 +968,9 @@ def _observe_scene() -> None:
     stamp = _scene_stamp(scene)
     previous = _OBSERVED.get("stamp")
     _OBSERVED["stamp"] = stamp
+    if _OBSERVED.get("resync"):
+        _OBSERVED["resync"] = False
+        return
     if previous is not None and previous != stamp:
         scene_changes.mark_user_conflict()
 
@@ -968,38 +981,88 @@ def _scene_stamp(scene) -> tuple:
     for obj in list(getattr(scene, "objects", []) or []):
         count += 1
         try:
-            loc = obj.matrix_world.translation
-            total += int(float(loc.x) * 100) + int(float(loc.y) * 100) * 13 + int(float(loc.z) * 100) * 17
-            rot = obj.rotation_euler
-            total += int(float(rot.z) * 100)
-            total += int(float(obj.scale.x) * 100)
+            for row in obj.matrix_world:
+                for value in row:
+                    total = (total * 31 + int(float(value) * 1000)) & 0xFFFFFFFFFFFFFFFF
+            for channel in obj.scale:
+                total = (total * 31 + int(float(channel) * 1000)) & 0xFFFFFFFFFFFFFFFF
+            total = (total * 31 + int(bool(obj.hide_viewport))) & 0xFFFFFFFFFFFFFFFF
+            for symbol in str(obj.name):
+                total = (total * 31 + ord(symbol)) & 0xFFFFFFFFFFFFFFFF
         except Exception:
             continue
-        if count >= 400:
-            break
     return count, total
+
+
+def _note_tool_start(job_id: int) -> None:
+    """Вызывается сервером MCP в основном потоке прямо перед исполнением команды."""
+    if int(_JOB.get("id") or 0) != int(job_id) or not _JOB.get("active"):
+        return
+    scene = getattr(getattr(bpy, "context", None), "scene", None)
+    if scene is None:
+        return
+    stamp = _scene_stamp(scene)
+    previous = _OBSERVED.get("stamp")
+    if previous is not None and previous != stamp:
+        scene_changes.mark_user_conflict()
+
+
+def _note_tool_done(job_id: int) -> None:
+    """Baseline обновляется в основном потоке сразу после собственной команды."""
+    if int(_JOB.get("id") or 0) != int(job_id):
+        return
+    scene = getattr(getattr(bpy, "context", None), "scene", None)
+    if scene is None:
+        return
+    _OBSERVED["stamp"] = _scene_stamp(scene)
+    _OBSERVED["scene_key"] = scene_key(scene)
+    _OBSERVED["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
+    _OBSERVED["sync_seq"] = int(_OBSERVED.get("sync_seq") or 0) + 1
+    _OBSERVED["resync"] = False
+
+
+def _tool_guard() -> dict:
+    return {
+        "scene_key": str(_JOB.get("scene_key") or ""),
+        "scene_uid": int(_JOB.get("scene_uid") or 0),
+        "job_id": int(_JOB.get("id") or 0),
+        "gen": int(_JOB.get("file_gen") or 0),
+    }
 
 
 def _run_tool(name: str, args: dict) -> tuple[str, str | None]:
     global _TOOL_ACTIVE
+    job_id = int(getattr(_TLS, "job_id", 0) or 0)
+    if job_id and (int(_JOB.get("id") or 0) != job_id or not _JOB.get("active")):
+        raise ChatError("Задание чата устарело. Команды остановлены.")
     if not _job_scene_current():
         raise ChatError("Сцена изменилась. Команды остановлены, чтобы не менять другую сцену.")
+    guard = _tool_guard()
+    sync_seq = int(_OBSERVED.get("sync_seq") or 0)
     _TOOL_ACTIVE = True
     try:
-        return _dispatch_tool(name, args)
+        return _dispatch_tool(name, args, guard)
     finally:
         _TOOL_ACTIVE = False
+        if int(_OBSERVED.get("sync_seq") or 0) == sync_seq:
+            _OBSERVED["resync"] = True
 
 
-def _dispatch_tool(name: str, args: dict) -> tuple[str, str | None]:
+def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[str, str | None]:
+    def guarded(params: dict | None = None) -> dict:
+        payload = dict(params or {})
+        if guard:
+            payload["_dwg_guard"] = dict(guard)
+        return payload
+
     spec = _BY_NAME.get(name)
     if spec is None:
         return f"Неизвестный инструмент {name}", None
     try:
         if name == "get_scene_info":
-            summary = _as_text(send_command("get_scene_info"))
+            summary = _as_text(send_command("get_scene_info", guarded()))
             try:
-                picked = _as_text(send_command("execute_code", {"code": _SELECTION_CODE}))
+                picked = _as_text(send_command("execute_code", guarded({"code": _SELECTION_CODE})))
             except BridgeError as error:
                 if "не запущен" in str(error) or "закрыто" in str(error):
                     raise
@@ -1010,11 +1073,11 @@ def _dispatch_tool(name: str, args: dict) -> tuple[str, str | None]:
             folder.mkdir(exist_ok=True)
             path = folder / f"viewport_{int(time.time() * 1000)}.png"
             size = max(512, min(2048, int(args.get("max_size") or 1400)))
-            send_command("get_viewport_screenshot", {"max_size": size, "filepath": str(path), "format": "png"})
+            send_command("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
             if not path.is_file():
                 return "Снимок не записан", None
             return "Снимок вьюпорта снят.", str(path)
-        return _present(send_command(spec["socket"], _socket_params(spec, args)))
+        return _present(send_command(spec["socket"], guarded(_socket_params(spec, args))))
     except BridgeError as error:
         message = str(error)
         if "не запущен" in message or "закрыто" in message:
@@ -1436,7 +1499,9 @@ def _complete_turn_api(
         recorded.append({"role": "assistant", "text": text or "Остановлено после нескольких шагов.", "call_ids": []})
         return text or "Остановлено после нескольких шагов.", image
     finally:
-        _TRANSCRIPT = recorded
+        _turn_job = int(getattr(_TLS, "job_id", 0) or 0)
+        if not _turn_job or int(_JOB.get("id") or 0) == _turn_job:
+            _TRANSCRIPT = recorded
 
 
 def _snapshot(output: list) -> list:
@@ -1534,7 +1599,9 @@ def complete_turn(
         recorded.append({"role": "assistant", "text": text or "Остановлено после нескольких шагов.", "call_ids": []})
         return text or "Остановлено после нескольких шагов.", image
     finally:
-        _TRANSCRIPT = recorded
+        _turn_job = int(getattr(_TLS, "job_id", 0) or 0)
+        if not _turn_job or int(_JOB.get("id") or 0) == _turn_job:
+            _TRANSCRIPT = recorded
 
 
 def release_turn() -> None:
@@ -1883,14 +1950,26 @@ def _redraw_view() -> None:
         pass
 
 
+def _on_file_load_generation(_dummy) -> None:
+    _FILE_GEN["value"] += 1
+
+
+try:
+    _load_handlers = bpy.app.handlers.load_post
+    if _on_file_load_generation not in _load_handlers:
+        _load_handlers.append(_on_file_load_generation)
+except Exception:
+    pass
+
+
 def _finish_timer():
     _observe_scene()
     if not _JOB.get("active"):
         return None
     job_id = int(_JOB.get("id") or 0)
     filepath = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
-    if filepath != str(_JOB.get("filepath") or ""):
-        origin = find_scene(str(_JOB.get("scene_key") or ""))
+    if filepath != str(_JOB.get("filepath") or "") or int(_FILE_GEN["value"]) != int(_JOB.get("file_gen") or 0):
+        origin = find_scene(str(_JOB.get("scene_key") or ""), int(_JOB.get("scene_uid") or 0))
         if origin is not None:
             try:
                 origin.dwgreader_chat_busy = False
@@ -1899,7 +1978,7 @@ def _finish_timer():
                 pass
         release_job(job_id)
         return None
-    scene = find_scene(str(_JOB.get("scene_key") or ""))
+    scene = find_scene(str(_JOB.get("scene_key") or ""), int(_JOB.get("scene_uid") or 0))
     if scene is None:
         release_job(job_id)
         return None
@@ -1961,6 +2040,9 @@ def _worker(
     job_id: int = 0,
 ) -> None:
     global _TRANSCRIPT
+    _TLS.job_id = int(job_id)
+    if int(_JOB.get("id") or 0) != int(job_id) or not _JOB.get("active"):
+        return
     _LIVE["text"] = ""
     _LIVE["tool"] = ""
     _LIVE["tools"] = []

@@ -25,9 +25,13 @@ from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup, UIList
 from bpy.utils import previews
 
 # Если библиотеки уже стоят, они видны до импорта модулей. Без них аддон всё равно включается.
-_VENDOR = Path(__file__).resolve().parent / "vendor"
+_ADDON = Path(__file__).resolve().parent
+_VENDOR = _ADDON / "vendor"
 if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
     sys.path.insert(0, str(_VENDOR))
+# dxf_read лежит рядом с модулями аддона. Подпроцесс находит его через cwd, сцена — нет.
+if (_ADDON / "dxf_read" / "__init__.py").is_file() and str(_ADDON) not in sys.path:
+    sys.path.insert(0, str(_ADDON))
 
 
 def _reload_stale_modules() -> None:
@@ -59,8 +63,9 @@ from .build_scene import (
     bind_scene,
     commit_underlay,
     discard_parked,
+    discard_orphan_underlay,
+    drop_attempt_placement_roots,
     drop_new_flagged,
-    drop_new_scene_roots,
     drop_objects,
     flagged_pointers,
     frame_objects,
@@ -1659,6 +1664,7 @@ class DWGREADER_OT_generate(Operator):
         scene = context.scene
         return (
             not context.window_manager.dwgreader_busy
+            and not _REPLACE["active"]
             and any(item.build for item in scene.dwgreader_selected)
             and scene.dwgreader_classified == scene.dwgreader_source
         )
@@ -2514,36 +2520,90 @@ _REPLACE = {"active": False, "cancel": False}
 
 def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_message: str | None = None) -> None:
     """Сборка после оператора. Старая подложка и расстановка живут до успешной подмены."""
+    scene_ref = bpy.data.scenes.get(scene_name)
+    if json_path and _REPLACE["active"]:
+        if scene_ref is not None:
+            scene_ref.dwgreader_status = "Сборка уже выполняется. Дождитесь завершения или отмените её"[:180]
+        return
     work = {
         "phase": "read",
+        "state": "not_started",
         "swap": None,
         "parked": [],
-        "kept_roots": set(),
-        "kept_autos": set(),
+        "kept_roots": None,
+        "kept_autos": None,
+        "root_name": "",
         "source": "",
         "count": 0,
         "pruned": (0, 0, 0),
         "stage": "чтение JSON",
+        "scene": scene_ref,
     }
 
-    def fail(scene, exc) -> None:
+    def cleanup_attempt(scene) -> list[str]:
+        """Удаляет только данные этой попытки. Ручные коллекции между фазами не трогает."""
+        problems: list[str] = []
         swap = work["swap"]
         if swap is not None:
-            swap.rollback()
+            try:
+                swap.rollback()
+            except Exception as exc:
+                problems.append(f"откат подложки не завершён: {exc}")
             work["swap"] = None
-        drop_new_scene_roots(scene, work["kept_roots"])
-        drop_new_flagged(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["kept_autos"])
-        restore_parked(work["parked"], scene)
+        if work["kept_roots"] is not None:
+            try:
+                drop_attempt_placement_roots(scene, work["kept_roots"], placement.ROOT_NAME)
+            except Exception as exc:
+                problems.append(f"расстановка не убрана: {exc}")
+        if work["kept_autos"] is not None:
+            try:
+                drop_new_flagged(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["kept_autos"])
+            except Exception as exc:
+                problems.append(f"автоздания не убраны: {exc}")
+        try:
+            restore_parked(work["parked"], scene)
+        except Exception as exc:
+            problems.append(f"прежние данные не возвращены: {exc}")
         work["parked"] = []
-        _REPLACE["active"] = False
-        scene.dwgreader_status = f"Ошибка ({work['stage']}): {exc}. Прежняя подложка сохранена."[:180]
+        return problems
+
+    def fail(scene, exc) -> None:
+        problems: list[str] = []
+        try:
+            if work["state"] == "staging":
+                problems = cleanup_attempt(scene)
+                work["state"] = "rolled_back"
+        finally:
+            _REPLACE["active"] = False
+            _REPLACE["cancel"] = False
+        if work["state"] == "committed":
+            scene.dwgreader_status = f"Подложка заменена, но очистка не завершена: {exc}"[:180]
+        elif problems:
+            scene.dwgreader_status = f"Ошибка ({work['stage']}): {exc}. Откат неполный: {'; '.join(problems)}"[:180]
+        elif work["state"] == "rolled_back":
+            scene.dwgreader_status = f"Ошибка ({work['stage']}): {exc}. Прежняя подложка сохранена."[:180]
+        else:
+            scene.dwgreader_status = f"Ошибка ({work['stage']}): {exc}. Сцена не изменялась."[:180]
 
     def run() -> None:
         import time as clock
 
-        scene = bpy.data.scenes.get(scene_name)
-        if scene is None:
+        scene = work["scene"]
+        try:
+            alive = scene is not None and scene.name in bpy.data.scenes
+        except ReferenceError:
+            alive = False
+        if not alive:
+            try:
+                if work["root_name"]:
+                    discard_orphan_underlay(work["root_name"])
+                restore_parked(work["parked"], None)
+            except Exception:
+                pass
+            work["parked"] = []
+            work["swap"] = None
             _REPLACE["active"] = False
+            _REPLACE["cancel"] = False
             return None
         if not json_path:
             with bind_scene(scene):
@@ -2561,14 +2621,22 @@ def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_mes
             _REPLACE["active"] = True
             _REPLACE["cancel"] = False
             try:
+                work["stage"] = "чтение JSON"
                 work["source"] = Path(json_path).read_text(encoding="utf-8")
-                json.loads(work["source"])
+                payload = json.loads(work["source"])
+                if not isinstance(payload, dict):
+                    raise ValueError("ожидался JSON-объект с описанием подложки")
+                layers = payload.get("layers")
+                if layers is not None and not isinstance(layers, list):
+                    raise ValueError("поле layers должно быть списком")
+                work["root_name"] = str(payload.get("root_collection") or UNDERLAY_ROOT)
                 with bind_scene(scene):
                     work["stage"] = "сохранение прежней сцены"
-                    park_named_roots(scene, placement.ROOT_NAME, work["parked"])
-                    park_flagged_objects(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["parked"])
                     work["kept_roots"] = scene_collection_pointers(scene)
                     work["kept_autos"] = flagged_pointers(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto")
+                    work["state"] = "staging"
+                    park_named_roots(scene, placement.ROOT_NAME, work["parked"])
+                    park_flagged_objects(scene, building_export.BUILDING_COLLECTION, "dwgreader_auto", work["parked"])
                     work["stage"] = "сборка подложки"
                     scene.dwgreader_status = "Сборка подложки"
                     count, swap = _stage_underlay_for(Path(json_path), scene)
@@ -2595,7 +2663,7 @@ def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_mes
                 base = bpy.context
                 if base is not None:
                     holder = base if getattr(base, "scene", None) is scene else _SceneHolder(base, scene)
-                    placed, placed_ok = placement.furnish_underlay(holder)
+                    placed, placed_ok = placement.furnish_underlay(holder, should_cancel=lambda: _REPLACE["cancel"])
                 if not placed_ok:
                     raise RuntimeError(placed or "новая расстановка не создана")
                 if _REPLACE["cancel"]:
@@ -2604,7 +2672,12 @@ def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_mes
                 swap = work["swap"]
                 swap.commit()
                 work["swap"] = None
-                discard_parked(work["parked"], scene)
+                work["state"] = "committed"
+                try:
+                    discard_parked(work["parked"], scene)
+                except Exception as exc:
+                    fail(scene, exc)
+                    return None
                 work["parked"] = []
         except Exception as exc:
             fail(scene, exc)

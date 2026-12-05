@@ -559,7 +559,8 @@ class SceneChangeTests(unittest.TestCase):
             "camera": "Camera",
         }
         diff = changes.diff_snapshots(before, after)
-        self.assertEqual(changes.headline(diff), "2 добавлено, 1 переименовано")
+        self.assertEqual(changes.headline(diff), "2 добавлено, 1 переименовано, камера сцены изменена")
+        self.assertEqual(diff["camera"], "Camera")
         lines = changes.change_lines(diff)
         self.assertIn("+ Lights", lines)
         self.assertIn("  + Key (свет)", lines)

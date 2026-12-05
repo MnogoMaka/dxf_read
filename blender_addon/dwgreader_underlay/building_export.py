@@ -2466,9 +2466,11 @@ def place_auto_buildings(context) -> str:
 
     skip_small = bool(getattr(scene, "dwgreader_skip_small_buildings", False))
     min_area = float(getattr(scene, "dwgreader_min_building_area_m2", 0.0) or 0.0)
+    from dxf_read.building_contract import auto_building_foundation
+
     pending = []
     for source in list(root.all_objects):
-        if source.type != "MESH" or str(source.get("category") or "") != "building":
+        if source.type != "MESH" or not auto_building_foundation(source.get("building_role"), source.get("category")):
             continue
         if getattr(source, "data", None) is None or not source.data.polygons:
             continue
