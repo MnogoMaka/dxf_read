@@ -1453,6 +1453,15 @@ class BlenderMCPServer:
             except queue.Empty:
                 break
 
+            params = command.get("params") if isinstance(command, dict) else None
+            guard = params.get("_dwg_guard") if isinstance(params, dict) else None
+            if isinstance(guard, dict) and not _dwg_command_allowed(guard):
+                try:
+                    client.sendall(json.dumps({"status": "error", "message": "Отменено"}).encode("utf-8"))
+                except Exception:
+                    print("Failed to send response - client disconnected")
+                continue
+
             try:
                 response = self.execute_command(command)
                 response_json = json.dumps(response)
@@ -6781,6 +6790,15 @@ def unregister():
     del bpy.types.Scene.blendermcp_hunyuan3d_texture
 
     print("BlenderMCP addon unregistered")
+
+def _dwg_command_allowed(guard):
+    """False — команда отменённого или устаревшего хода. Ошибка импорта не блокирует ручной MCP."""
+    try:
+        from dwgreader_underlay import scene_chat as chat
+        return bool(chat.command_allowed(guard.get("job_id"), guard.get("issued_at")))
+    except Exception:
+        return True
+
 
 def _dwg_guard_refusal(guard):
     """Проверка контекста задания DWGREADER в основном потоке перед исполнением команды."""

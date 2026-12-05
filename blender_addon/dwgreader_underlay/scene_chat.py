@@ -28,6 +28,7 @@ RESPONSES_URL = "https://api.openai.com/v1/responses"
 MAX_ROUNDS = 12
 MAX_TOOL_FAILURES = 4
 MAX_SAME_FAILURE = 2
+COMMAND_MAX_AGE = 120.0
 MAX_MESSAGES = 30
 MAX_CHATS = 40
 TOOL_TEXT_LIMIT = 8000
@@ -1253,7 +1254,34 @@ def _tool_guard() -> dict:
         "scene_uid": int(_JOB.get("scene_uid") or 0),
         "job_id": int(_JOB.get("id") or 0),
         "gen": int(_JOB.get("file_gen") or 0),
+        "issued_at": time.time(),
+        "command_id": uuid.uuid4().hex,
     }
+
+
+def command_allowed(job_id, issued_at) -> bool:
+    """Команду ещё можно выполнять: тот же ход, он не отменён и не старше 120 с."""
+    try:
+        age = time.time() - float(issued_at)
+    except (TypeError, ValueError):
+        return False
+    return (
+        int(_JOB.get("id") or 0) == int(job_id or 0)
+        and bool(_JOB.get("active"))
+        and not _CANCEL.is_set()
+        and age < COMMAND_MAX_AGE
+    )
+
+
+def _mcp(command: str, params: dict | None = None):
+    if _CANCEL.is_set():
+        raise ChatError("Отменено", "cancelled")
+    try:
+        return send_command(command, params, cancel=_CANCEL)
+    except BridgeError as error:
+        if _CANCEL.is_set() or str(error) == "Отменено":
+            raise ChatError("Отменено", "cancelled") from error
+        raise
 
 
 def _run_tool(name: str, args: dict) -> tuple[str, str | None]:
@@ -1286,9 +1314,9 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
         return f"Неизвестный инструмент {name}", None
     try:
         if name == "get_scene_info":
-            summary = _render_tool_value(send_command("get_scene_info", guarded()))
+            summary = _render_tool_value(_mcp("get_scene_info", guarded()))
             try:
-                picked = _render_tool_value(send_command("execute_code", guarded({"code": _SELECTION_CODE})))
+                picked = _render_tool_value(_mcp("execute_code", guarded({"code": _SELECTION_CODE})))
             except BridgeError as error:
                 if "не запущен" in str(error) or "закрыто" in str(error):
                     raise
@@ -1299,11 +1327,11 @@ def _dispatch_tool(name: str, args: dict, guard: dict | None = None) -> tuple[st
             folder.mkdir(exist_ok=True)
             path = folder / f"viewport_{int(time.time() * 1000)}.png"
             size = max(512, min(2048, int(args.get("max_size") or 1400)))
-            send_command("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
+            _mcp("get_viewport_screenshot", guarded({"max_size": size, "filepath": str(path), "format": "png"}))
             if not path.is_file():
                 return "Снимок не записан", None
             return "Снимок вьюпорта снят.", str(path)
-        return _present(send_command(spec["socket"], guarded(_socket_params(spec, args))))
+        return _present(_mcp(spec["socket"], guarded(_socket_params(spec, args))))
     except BridgeError as error:
         message = str(error)
         if "не запущен" in message or "закрыто" in message:

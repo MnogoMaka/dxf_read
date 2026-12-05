@@ -118,7 +118,6 @@ class CancelTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    @unittest.skip("этап 2.3")
     def test_mcp_socket_closes_on_cancel(self) -> None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
@@ -171,6 +170,19 @@ class CancelTests(unittest.TestCase):
             cancel.set()
             server.close()
             thread.join(timeout=2)
+
+    def test_cancelled_or_stale_command_is_refused(self) -> None:
+        scene_chat._JOB["id"] = 3
+        scene_chat._JOB["active"] = True
+        scene_chat._CANCEL.clear()
+        now = time.time()
+        self.assertTrue(scene_chat.command_allowed(3, now))
+        scene_chat._CANCEL.set()
+        self.assertFalse(scene_chat.command_allowed(3, now))
+        scene_chat._CANCEL.clear()
+        self.assertFalse(scene_chat.command_allowed(9, now))
+        self.assertFalse(scene_chat.command_allowed(3, now - 121))
+        scene_chat._JOB["active"] = False
 
     @unittest.skip("этап 2.4")
     def test_job_is_abandoned_after_stall(self) -> None:
