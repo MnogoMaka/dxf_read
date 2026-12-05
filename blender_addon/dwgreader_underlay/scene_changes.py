@@ -27,7 +27,7 @@ _MODIFIER_TYPES = {"FLOAT", "INT", "BOOLEAN", "ENUM", "STRING"}
 
 
 _CHECKPOINTS: dict[str, dict] = {}
-_PENDING: dict = {"token": "", "before": None}
+_PENDING: dict = {"token": "", "before": None, "manual": set(), "partial": ""}
 _TYPE = {
     "MESH": "меш",
     "CURVE": "кривая",
@@ -489,9 +489,20 @@ def _trim_checkpoints() -> None:
         _CHECKPOINTS.pop(next(iter(_CHECKPOINTS)))
 
 
-def mark_user_conflict() -> None:
-    """Ручное действие между инструментами. Глобальный Undo в этом случае не обещается."""
+def mark_user_conflict(uids=None) -> None:
+    """Ручное действие между инструментами. Без uid остаётся прежний глобальный флаг."""
     _PENDING["conflict"] = True
+    if uids is None:
+        return
+    manual = _PENDING.get("manual")
+    if not isinstance(manual, set):
+        manual = set()
+    for uid in uids:
+        try:
+            manual.add(int(uid))
+        except (TypeError, ValueError):
+            continue
+    _PENDING["manual"] = manual
 
 
 def arm(scene) -> None:
@@ -504,6 +515,8 @@ def arm(scene) -> None:
     _PENDING["token"] = token
     _PENDING["before"] = capture_scene(scene)
     _PENDING["conflict"] = False
+    _PENDING["manual"] = set()
+    _PENDING["partial"] = ""
     _PENDING["scene"] = scene
 
 
@@ -515,6 +528,8 @@ def take_result(scene=None) -> dict | None:
     _PENDING["before"] = None
     _PENDING["token"] = ""
     _PENDING["conflict"] = False
+    _PENDING["manual"] = set()
+    _PENDING["partial"] = ""
     _PENDING["scene"] = None
     if not before or not token:
         return None
@@ -566,6 +581,8 @@ def clear_checkpoints() -> None:
     _PENDING["token"] = ""
     _PENDING["scene"] = None
     _PENDING["conflict"] = False
+    _PENDING["manual"] = set()
+    _PENDING["partial"] = ""
 
 
 def _objects_by_uid(scene) -> dict:

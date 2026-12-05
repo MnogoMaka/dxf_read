@@ -50,7 +50,18 @@ _JOB: dict = {
 }
 _OUTGOING: list[str] = []
 _LIVE: dict = {"text": "", "tool": "", "tools": [], "summary": ""}
-_OBSERVED = {"scene_key": "", "filepath": "", "stamp": None, "resync": False, "sync_seq": 0}
+_OBSERVED = {
+    "scene_key": "",
+    "filepath": "",
+    "stamp": None,
+    "deep": {},
+    "resync": False,
+    "sync_seq": 0,
+    "partial": "",
+}
+DEEP_OBJECTS = 500
+DEEP_VERTS = 20_000
+_PARTIAL_WATCH = "часть данных без отката"
 _TOOL_ACTIVE = False
 _TLS = threading.local()
 _FILE_GEN = {"value": 0}
@@ -1282,6 +1293,8 @@ def begin_job(scene) -> int:
     _OBSERVED["scene_key"] = _JOB["scene_key"]
     _OBSERVED["filepath"] = _JOB["filepath"]
     _OBSERVED["stamp"] = None
+    _OBSERVED["deep"] = {}
+    _OBSERVED["partial"] = ""
     return int(_JOB["id"])
 
 
@@ -1319,56 +1332,205 @@ def _observe_scene() -> None:
     _OBSERVED["scene_key"] = scene_key(scene) if scene is not None else ""
     if scene is None or _TOOL_ACTIVE or not _JOB.get("active"):
         return
-    stamp = _scene_stamp(scene)
-    previous = _OBSERVED.get("stamp")
-    _OBSERVED["stamp"] = stamp
+    current = _scene_map(scene)
     if _OBSERVED.get("resync"):
+        _OBSERVED["stamp"] = current
         _OBSERVED["resync"] = False
         return
-    if previous is not None and previous != stamp:
-        scene_changes.mark_user_conflict()
+    previous = _OBSERVED.get("stamp")
+    _OBSERVED["stamp"] = current
+    changed = _changed_uids(previous if isinstance(previous, dict) else None, current)
+    if changed:
+        scene_changes.mark_user_conflict(changed)
 
 
-def _scene_stamp(scene) -> tuple:
-    total = 0
-    count = 0
-    for obj in list(getattr(scene, "objects", []) or []):
-        count += 1
+def _scene_objects(scene) -> list:
+    try:
+        return list(getattr(scene, "objects", []) or [])
+    except Exception:
+        return []
+
+
+def _rounded_matrix(obj) -> tuple:
+    matrix = getattr(obj, "matrix_world", None)
+    if matrix is None:
+        return ()
+    flat = []
+    try:
+        for row in matrix:
+            for value in row:
+                flat.append(scene_changes._round_value(value))
+    except Exception:
+        return ()
+    return tuple(flat)
+
+
+def _slot_names(obj) -> tuple:
+    names = []
+    for slot in list(getattr(obj, "material_slots", []) or []):
+        material = getattr(slot, "material", None)
+        names.append("" if material is None else str(getattr(material, "name", "") or ""))
+    return tuple(names)
+
+
+def _modifier_flags(obj) -> tuple:
+    found = []
+    for modifier in list(getattr(obj, "modifiers", []) or []):
+        found.append((
+            str(getattr(modifier, "name", "") or ""),
+            bool(getattr(modifier, "show_viewport", True)),
+            bool(getattr(modifier, "show_render", True)),
+        ))
+    return tuple(found)
+
+
+def _mesh_counts(obj) -> tuple[int, int]:
+    if str(getattr(obj, "type", "") or "") != "MESH":
+        return 0, 0
+    mesh = getattr(obj, "data", None)
+    if mesh is None:
+        return 0, 0
+    try:
+        verts = len(mesh.vertices)
+    except Exception:
+        verts = 0
+    try:
+        polygons = len(mesh.polygons)
+    except Exception:
+        polygons = 0
+    return int(verts), int(polygons)
+
+
+def _cheap_stamp(obj) -> tuple:
+    verts, polygons = _mesh_counts(obj)
+    return (
+        str(getattr(obj, "name", "") or ""),
+        str(getattr(obj, "type", "") or ""),
+        _rounded_matrix(obj),
+        bool(getattr(obj, "hide_viewport", False)),
+        bool(getattr(obj, "hide_render", False)),
+        scene_changes._collection_name(obj),
+        verts,
+        polygons,
+        _slot_names(obj),
+        _modifier_flags(obj),
+    )
+
+
+def _scene_map(scene) -> dict[int, tuple]:
+    """Дешёвый тик: движение, имя, видимость, материал, модификатор, число вершин. Не сдвиг вершины."""
+    found: dict[int, tuple] = {}
+    for obj in _scene_objects(scene):
         try:
-            for row in obj.matrix_world:
-                for value in row:
-                    total = (total * 31 + int(float(value) * 1000)) & 0xFFFFFFFFFFFFFFFF
-            for channel in obj.scale:
-                total = (total * 31 + int(float(channel) * 1000)) & 0xFFFFFFFFFFFFFFFF
-            total = (total * 31 + int(bool(obj.hide_viewport))) & 0xFFFFFFFFFFFFFFFF
-            for symbol in str(obj.name):
-                total = (total * 31 + ord(symbol)) & 0xFFFFFFFFFFFFFFFF
+            found[int(scene_changes._uid(obj))] = _cheap_stamp(obj)
         except Exception:
             continue
-    return count, total
+    return found
+
+
+def _changed_uids(previous: dict | None, current: dict) -> list[int]:
+    if not previous:
+        return []
+    changed = [uid for uid, item in previous.items() if current.get(uid) != item]
+    changed.extend(uid for uid in current if uid not in previous)
+    return changed
+
+
+def _note_partial() -> None:
+    _OBSERVED["partial"] = _PARTIAL_WATCH
+    scene_changes._PENDING["partial"] = _PARTIAL_WATCH
+
+
+def _deep_signature(obj) -> tuple | None:
+    stamp = scene_changes._mesh_stamp(obj)
+    if not isinstance(stamp, dict):
+        return None
+    return (stamp.get("verts"), stamp.get("hash"), stamp.get("topo"))
+
+
+def _deep_map(scene, skip: set[int] | None = None) -> dict[int, tuple] | None:
+    """None — сцена слишком большая, глубокий обход не делается."""
+    objects = _scene_objects(scene)
+    if len(objects) > DEEP_OBJECTS:
+        _note_partial()
+        return None
+    skipped = set(skip or ())
+    found: dict[int, tuple] = {}
+    limited = False
+    for obj in objects:
+        try:
+            uid = int(scene_changes._uid(obj))
+        except Exception:
+            continue
+        if uid in skipped:
+            continue
+        verts, _polygons = _mesh_counts(obj)
+        if verts > DEEP_VERTS:
+            limited = True
+            continue
+        if str(getattr(obj, "type", "") or "") != "MESH":
+            continue
+        signature = _deep_signature(obj)
+        if signature is not None:
+            found[uid] = signature
+    if limited:
+        _note_partial()
+    return found
+
+
+def _user_mesh_edits(previous: dict, current: dict | None, skip: set[int]) -> list[int]:
+    if not isinstance(current, dict):
+        return []
+    found = []
+    for uid, signature in previous.items():
+        if uid in skip:
+            continue
+        now = current.get(uid)
+        if now is not None and now != signature:
+            found.append(uid)
+    return found
 
 
 def _note_tool_start(job_id: int) -> None:
-    """Вызывается сервером MCP в основном потоке прямо перед исполнением команды."""
+    """Главный поток перед командой: ручные правки и глубокий отпечаток до её изменений."""
     if int(_JOB.get("id") or 0) != int(job_id) or not _JOB.get("active"):
         return
     scene = getattr(getattr(bpy, "context", None), "scene", None)
     if scene is None:
         return
-    stamp = _scene_stamp(scene)
+    current = _scene_map(scene)
     previous = _OBSERVED.get("stamp")
-    if previous is not None and previous != stamp:
-        scene_changes.mark_user_conflict()
+    changed = _changed_uids(previous if isinstance(previous, dict) else None, current)
+    deep = _deep_map(scene)
+    if isinstance(deep, dict):
+        changed.extend(_user_mesh_edits(_OBSERVED.get("deep") or {}, deep, set(changed)))
+        _OBSERVED["deep"] = deep
+    else:
+        _OBSERVED["deep"] = {}
+    if changed:
+        scene_changes.mark_user_conflict(changed)
+    _OBSERVED["stamp"] = current
 
 
 def _note_tool_done(job_id: int) -> None:
-    """Baseline обновляется в основном потоке сразу после собственной команды."""
+    """Baseline после своей команды. Глубоко смотрим только объекты, которые команда не меняла."""
     if int(_JOB.get("id") or 0) != int(job_id):
         return
     scene = getattr(getattr(bpy, "context", None), "scene", None)
     if scene is None:
         return
-    _OBSERVED["stamp"] = _scene_stamp(scene)
+    current = _scene_map(scene)
+    previous = _OBSERVED.get("stamp")
+    command_changed = set(_changed_uids(previous if isinstance(previous, dict) else None, current))
+    deep = _deep_map(scene, command_changed)
+    if isinstance(deep, dict):
+        edited = _user_mesh_edits(_OBSERVED.get("deep") or {}, deep, command_changed)
+        if edited:
+            scene_changes.mark_user_conflict(edited)
+        _OBSERVED["deep"] = deep
+    else:
+        _OBSERVED["deep"] = {}
+    _OBSERVED["stamp"] = current
     _OBSERVED["scene_key"] = scene_key(scene)
     _OBSERVED["filepath"] = str(getattr(getattr(bpy, "data", None), "filepath", "") or "")
     _OBSERVED["sync_seq"] = int(_OBSERVED.get("sync_seq") or 0) + 1
