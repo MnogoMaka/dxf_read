@@ -1504,19 +1504,29 @@ def _complete_turn_api(
             _LIVE["text"] = ""
             _LIVE["summary"] = ""
             data = _post_completion(model, messages, api)
-            message = data["choices"][0].get("message") if isinstance(data["choices"][0], dict) else {}
-            if not isinstance(message, dict):
-                message = {}
+            choice = data["choices"][0] if isinstance(data["choices"][0], dict) else {}
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
             text = str(message.get("content") or "").strip() or text
             if text:
                 _LIVE["text"] = text
                 if on_text is not None:
                     on_text(text)
             calls = _completion_calls(message)
+            cut = str(choice.get("finish_reason") or "") in {"length", "content_filter"}
+            if cut and calls:
+                recorded.append({
+                    "role": "assistant",
+                    "text": text or "Поток оборвался до вызова инструмента.",
+                    "call_ids": [],
+                    "truncated": True,
+                })
+                raise ChatError("Ответ оборвался. Команды не выполнены.", "truncated")
             if not calls:
                 entry = {"role": "assistant", "text": text, "call_ids": []}
                 if image:
                     entry["image"] = image
+                if cut:
+                    entry["truncated"] = True
                 recorded.append(entry)
                 return text or "Модель ничего не ответила.", image
             packed = _assistant_for_tools(message, calls)
@@ -2074,6 +2084,8 @@ def _finish_timer():
     card = scene_changes.take_result(scene)
     if card:
         entries.append(card)
+    if any(isinstance(entry, dict) and entry.get("truncated") for entry in entries):
+        scene.dwgreader_status = "Ответ оборван (поток прерван)"
     original_chat = str(_JOB.get("chat_id") or "")
     current_chat = str(getattr(scene, "dwgreader_chat_id", "") or "")
     if original_chat and current_chat and original_chat != current_chat:

@@ -422,7 +422,13 @@ def _items(context) -> list[dict]:
                 "resolved": str(item.get("resolved") or ""),
             })
             continue
-        if role == "assistant" and not item.get("text") and not item.get("summary") and not item.get("image"):
+        if (
+            role == "assistant"
+            and not item.get("text")
+            and not item.get("summary")
+            and not item.get("image")
+            and not item.get("truncated")
+        ):
             continue
         pictures = item.get("images") or []
         if isinstance(pictures, str):
@@ -433,6 +439,7 @@ def _items(context) -> list[dict]:
             "summary": str(item.get("summary") or ""),
             "image": str(item.get("image") or ""),
             "images": [str(path) for path in pictures if path],
+            "truncated": bool(item.get("truncated")),
         })
     if getattr(scene, "dwgreader_chat_busy", False):
         live = chat._LIVE
@@ -557,8 +564,9 @@ def _measure(rows: list[dict], inner: float, size: int) -> list[dict]:
         text_rows, text_h = ([], 0.0) if blank else _blocks_height(body or " ", text_w, size)
         shot_boxes = _shot_boxes(pictures[:4], text_w, max(96.0, float(size) * 9))
         image_h = (max(box[2] for box in shot_boxes) + 8) if shot_boxes else 0
+        note_h = (_line_height(max(10, size - 2)) + 4) if row.get("truncated") else 0.0
         pad = 16 if card else 2
-        height = pad + summary_h + text_h + image_h
+        height = pad + summary_h + text_h + note_h + image_h
         laid.append({
             **row,
             "top": cursor,
@@ -1236,6 +1244,11 @@ def _paint(context) -> None:
                             _draw_lines(row.get("text_rows") or [], pen_x, pen_top, row["width"] - 20, size, ink)
                             if row.get("text_rows"):
                                 pen_top -= sum(block[2] + 4 for block in row["text_rows"])
+                            if row.get("truncated"):
+                                pen_top -= _line_height(small)
+                                _font(small, TEXT_FAINT)
+                                blf.position(0, pen_x, pen_top + 3, 0)
+                                blf.draw(0, "ответ оборван")
                         if row.get("shot_boxes"):
                             sx = pen_x
                             for path, fit_w, fit_h in row["shot_boxes"]:
