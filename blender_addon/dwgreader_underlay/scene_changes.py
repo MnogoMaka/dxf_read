@@ -186,7 +186,7 @@ def _mesh_limit(prev: dict, item: dict) -> str:
     if not old or not new or old.get("hash") == new.get("hash"):
         return ""
     if old.get("coords") is None or new.get("coords") is None:
-        return f"{item.get('name')}: координаты большого меша обнаружены, но не откатываются"
+        return "координаты меша > 2000 вершин не откатываются"
     return ""
 
 
@@ -524,6 +524,7 @@ def take_result(scene=None) -> dict | None:
     before = _PENDING.get("before")
     token = str(_PENDING.get("token") or "")
     conflict = bool(_PENDING.get("conflict"))
+    manual = set(_PENDING.get("manual") or ())
     target = scene or _PENDING.get("scene") or getattr(getattr(bpy, "context", None), "scene", None)
     _PENDING["before"] = None
     _PENDING["token"] = ""
@@ -550,11 +551,14 @@ def take_result(scene=None) -> dict | None:
         "token": token,
         "scene": target,
         "conflict": conflict,
+        "manual": sorted(manual),
     }
     _trim_checkpoints()
     text = headline(changes)
     if conflict:
         text = f"{text}. Были ручные правки во время ответа"
+    if manual:
+        text = f"{text}. Ручные правки сохранены: {len(manual)} объектов"
     return {
         "role": "changes",
         "text": text,
@@ -571,8 +575,11 @@ def has_checkpoint(checkpoint: str) -> bool:
 def keep(checkpoint: str) -> None:
     snap = _CHECKPOINTS.pop(checkpoint, None)
     scene = (snap or {}).get("scene") or getattr(getattr(bpy, "context", None), "scene", None)
-    if scene is not None and str(scene.get("dwgreader_undo_token") or "") == checkpoint:
-        _clear_token(scene)
+    try:
+        if scene is not None and str(scene.get("dwgreader_undo_token") or "") == checkpoint:
+            _clear_token(scene)
+    except ReferenceError:
+        return
 
 
 def clear_checkpoints() -> None:
@@ -669,6 +676,7 @@ def _local_restore(snap: dict, scene) -> list[str]:
     after = snap.get("after") or {}
     saved = before.get("objects") or {}
     after_objs = after.get("objects") or {}
+    manual = {int(uid) for uid in snap.get("manual") or ()}
     current = _objects_by_uid(scene)
 
     def user_touched(uid, obj) -> bool:
@@ -688,6 +696,9 @@ def _local_restore(snap: dict, scene) -> list[str]:
             name = str(obj.name)
             if getattr(obj, "library", None) is not None:
                 notes.append(f"{name}: библиотечный объект не удалён")
+                continue
+            if uid in manual:
+                notes.append(f"{name}: добавлен вручную, оставлен")
                 continue
             if user_touched(uid, obj):
                 notes.append(f"{name}: изменён после ответа, не удалён")
@@ -711,6 +722,9 @@ def _local_restore(snap: dict, scene) -> list[str]:
         if record is None:
             continue
         try:
+            if uid in manual:
+                notes.append(f"{obj.name}: ручная правка сохранена")
+                continue
             if user_touched(uid, obj):
                 notes.append(f"{obj.name}: изменён после ответа, откат пропущен")
                 continue
@@ -772,7 +786,7 @@ def _local_restore(snap: dict, scene) -> list[str]:
         if before_mesh and now_mesh and not _same_value("mesh", before_mesh, now_mesh):
             mesh = getattr(obj, "data", None)
             if before_mesh.get("coords") is None:
-                notes.append(f"{name}: координаты большого меша не откатываются")
+                notes.append("координаты меша > 2000 вершин не откатываются")
             elif before_mesh.get("verts") != now_mesh.get("verts") or before_mesh.get("topo") != now_mesh.get("topo"):
                 notes.append(f"{name}: топология меша изменена, полный откат недоступен")
             elif int(getattr(mesh, "users", 1) or 1) > 1:
@@ -845,13 +859,18 @@ def _unreverted(snap: dict, scene) -> list[str]:
     """Что из изменений ответа осталось после отката. Независимые ручные данные не считаются."""
     before = snap.get("before") or {}
     saved = before.get("objects") or {}
+    manual = {int(uid) for uid in snap.get("manual") or ()}
     current = _objects_by_uid(scene)
     notes: list[str] = []
     for uid in snap.get("added") or []:
+        if uid in manual:
+            continue
         obj = current.get(uid)
         if obj is not None:
             notes.append(f"{getattr(obj, 'name', uid)}: объект ответа остался в сцене")
     for uid in snap.get("changed") or []:
+        if uid in manual:
+            continue
         record = saved.get(uid)
         obj = current.get(uid)
         if record is None or obj is None:
@@ -872,7 +891,8 @@ def revert(checkpoint: str, scene=None) -> RevertResult:
     snap = _CHECKPOINTS.get(checkpoint)
     if snap is None:
         return RevertResult("missing", "Точка отката уже недоступна")
-    if snap.get("conflict"):
+    manual = {int(uid) for uid in snap.get("manual") or ()}
+    if snap.get("conflict") and not manual:
         return RevertResult(
             "partial",
             "Пока шёл ответ, сцена менялась вручную. Общий откат не выполнен, точка сохранена.",
@@ -885,14 +905,14 @@ def revert(checkpoint: str, scene=None) -> RevertResult:
             "partial",
             "Точка создана без набора изменений ответа. Полный откат недоступен, данные не изменялись.",
         )
-    notes = _local_restore(snap, target)
     try:
+        notes = _local_restore(snap, target)
         view = getattr(getattr(bpy, "context", None), "view_layer", None)
         if view is not None:
             view.update()
-    except Exception:
-        pass
-    notes.extend(_unreverted(snap, target))
+        notes.extend(_unreverted(snap, target))
+    except ReferenceError:
+        return RevertResult("missing", "Сцена закрыта")
     if notes:
         detail = "; ".join(dict.fromkeys(notes))
         return RevertResult("partial", f"Откат неполный: {detail}")

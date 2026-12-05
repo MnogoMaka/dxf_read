@@ -230,5 +230,159 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(scene_changes._PENDING["partial"], scene_chat._PARTIAL_WATCH)
 
 
+class _Point:
+    def __init__(self, x: float, y: float = 0.0, z: float = 0.0) -> None:
+        self.x = x
+        self.y = y
+        self.z = z
+
+    def __iter__(self):
+        yield self.x
+        yield self.y
+        yield self.z
+
+
+class _World:
+    def __init__(self, x: float = 0.0) -> None:
+        self.translation = _Point(x)
+        self.rows = ((x, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def to_euler(self):
+        return (0.0, 0.0, 0.0)
+
+    def to_scale(self):
+        return (1.0, 1.0, 1.0)
+
+
+class _Co:
+    def __init__(self, point: tuple) -> None:
+        self.co = point
+
+
+class _Board:
+    def __init__(self, objects: list) -> None:
+        self.objects = objects
+        self.camera = None
+        self._props: dict = {}
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+    def __setitem__(self, key, value) -> None:
+        self._props[key] = value
+
+    def keys(self):
+        return self._props.keys()
+
+    def __contains__(self, key) -> bool:
+        return key in self._props
+
+
+def _body(uid: int, name: str, coords: list[tuple], materials=None) -> _Obj:
+    mesh = _Mesh(coords)
+    mesh.vertices = [_Co(point) for point in coords]
+    mesh.materials = list(materials or [])
+    obj = _Obj(uid, name, mesh=mesh)
+    obj.matrix_world = _World()
+    obj.matrix_basis = _World()
+    obj.matrix_parent_inverse = _World()
+    obj.parent = None
+    obj.animation_data = None
+    obj.constraints = []
+    obj.rotation_mode = "XYZ"
+    return obj
+
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scene_changes.clear_checkpoints()
+
+    def test_manual_vertex_edit_is_not_rolled_back(self) -> None:
+        obj = _body(7, "Куб", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        scene = _Board([obj])
+        scene_changes.arm(scene)
+        obj.data.vertices[0].co = (0.5, 0.2, 0.0)
+        scene_changes.mark_user_conflict([7])
+        card = scene_changes.take_result(scene)
+        self.assertIn("Ручные правки сохранены: 1 объектов", card["text"])
+        result = scene_changes.revert(card["checkpoint"], scene)
+        self.assertEqual(result.status, "partial")
+        self.assertIn("ручная правка сохранена", result.note)
+        self.assertEqual(obj.data.vertices[0].co, (0.5, 0.2, 0.0))
+
+    def test_manual_material_change_is_kept(self) -> None:
+        material = types.SimpleNamespace(name="Краска", diffuse_color=(1.0, 0.0, 0.0, 1.0), node_tree=None)
+        obj = _body(7, "Куб", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)], [material])
+        scene = _Board([obj])
+        scene_changes.arm(scene)
+        material.diffuse_color = (0.0, 1.0, 0.0, 1.0)
+        scene_changes.mark_user_conflict([7])
+        card = scene_changes.take_result(scene)
+        result = scene_changes.revert(card["checkpoint"], scene)
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(material.diffuse_color, (0.0, 1.0, 0.0, 1.0))
+        self.assertIn("ручная правка сохранена", result.note)
+
+    def test_added_object_touched_by_user_is_kept(self) -> None:
+        scene = _Board([])
+        scene_changes.arm(scene)
+        obj = _body(9, "Новый", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        scene.objects.append(obj)
+        scene_changes.mark_user_conflict([9])
+        card = scene_changes.take_result(scene)
+        result = scene_changes.revert(card["checkpoint"], scene)
+        self.assertIn(obj, scene.objects)
+        self.assertEqual(result.status, "partial")
+        self.assertIn("добавлен вручную, оставлен", result.note)
+
+    def test_large_mesh_reports_partial(self) -> None:
+        coords = [(0.0, 0.0, 0.0)] * (scene_changes._MAX_MESH_COORDS + 1)
+        obj = _body(3, "Город", coords)
+        scene = _Board([obj])
+        scene_changes.arm(scene)
+        obj.data.vertices[0].co = (1.0, 0.0, 0.0)
+        card = scene_changes.take_result(scene)
+        self.assertTrue(any("координаты меша > 2000 вершин не откатываются" in line for line in card["lines"]))
+        result = scene_changes.revert(card["checkpoint"], scene)
+        self.assertEqual(result.status, "partial")
+        self.assertIn("координаты меша > 2000 вершин не откатываются", result.note)
+        self.assertEqual(obj.data.vertices[0].co, (1.0, 0.0, 0.0))
+
+    def test_edit_after_reply_is_not_rolled_back(self) -> None:
+        obj = _body(4, "Стена", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        scene = _Board([obj])
+        scene_changes.arm(scene)
+        obj.matrix_world = _World(1.0)
+        card = scene_changes.take_result(scene)
+        obj.matrix_world = _World(5.0)
+        result = scene_changes.revert(card["checkpoint"], scene)
+        self.assertEqual(result.status, "partial")
+        self.assertIn("изменён после ответа", result.note)
+        self.assertEqual(obj.matrix_world.translation.x, 5.0)
+
+    def test_closed_scene_is_reported(self) -> None:
+        class _Dead:
+            @property
+            def objects(self):
+                raise ReferenceError("closed")
+
+            camera = None
+
+            def get(self, *_args, **_kwargs):
+                raise ReferenceError("closed")
+
+        obj = _body(4, "Стена", [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        scene = _Board([obj])
+        scene_changes.arm(scene)
+        obj.matrix_world = _World(1.0)
+        card = scene_changes.take_result(scene)
+        result = scene_changes.revert(card["checkpoint"], _Dead())
+        self.assertEqual(result.status, "missing")
+        self.assertEqual(result.note, "Сцена закрыта")
+
+
 if __name__ == "__main__":
     unittest.main()
