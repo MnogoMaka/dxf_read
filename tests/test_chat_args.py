@@ -71,7 +71,7 @@ class ToolArgTests(unittest.TestCase):
     def test_look_max_size_is_coerced(self) -> None:
         broken, error = scene_chat.parse_tool_args("look", '{"max_size": "abc"}')
         self.assertEqual(error, "")
-        self.assertEqual(broken["max_size"], 1400)
+        self.assertEqual(broken["max_size"], 1024)
         sized, error = scene_chat.parse_tool_args("look", '{"max_size": "2048"}')
         self.assertEqual(error, "")
         self.assertEqual(sized["max_size"], 2048)

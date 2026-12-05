@@ -203,6 +203,7 @@ class FinishTests(unittest.TestCase):
 
     def _finish(self, *, error: str, entries: list) -> _Scene:
         scene = _Scene()
+        scene.dwgreader_chat_log = json.dumps([{"role": "user", "text": "вопрос"}], ensure_ascii=False)
         scene_chat.bpy.data = types.SimpleNamespace(scenes=[scene], filepath="one.blend", objects=[])
         scene_chat.bpy.context = types.SimpleNamespace(
             scene=scene,

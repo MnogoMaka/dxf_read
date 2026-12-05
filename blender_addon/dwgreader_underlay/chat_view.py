@@ -2025,8 +2025,8 @@ def _send(context) -> None:
             written = "\n".join(line.body for line in block.lines).strip()
             if written == text:
                 block.clear()
-    except Exception:
-        pass
+    except (AttributeError, ReferenceError, RuntimeError):
+        block = None
     _UI["lines"] = [""]
     _UI["row"] = 0
     _UI["col"] = 0

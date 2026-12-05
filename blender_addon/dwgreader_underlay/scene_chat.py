@@ -2818,12 +2818,12 @@ def _draft_value(scene) -> str:
     scene.dwgreader_chat_draft = written
     try:
         scene.dwgreader_status = "Черновик перенесён из блока DWGREADER Chat"
-    except Exception:
-        pass
+    except (AttributeError, ReferenceError, RuntimeError):
+        return written
     try:
         block.clear()
-    except Exception:
-        pass
+    except (AttributeError, ReferenceError, RuntimeError):
+        return written
     return written
 
 
@@ -2833,8 +2833,8 @@ def _clear_draft(scene) -> None:
         block = bpy.data.texts.get(DRAFT_NAME)
         if block is not None:
             block.clear()
-    except Exception:
-        pass
+    except (AttributeError, ReferenceError, RuntimeError):
+        return
 
 
 def draw(layout, context) -> None:
@@ -3158,8 +3158,8 @@ class DWGREADER_OT_chat_send(Operator):
         except Exception as error:
             try:
                 scene.dwgreader_chat_log = previous_log
-            except Exception:
-                pass
+            except (AttributeError, ReferenceError, RuntimeError):
+                scene.dwgreader_status = "Журнал не восстановлен"
             scene.dwgreader_chat_draft = previous_draft
             scene.dwgreader_chat_busy = False
             release_job(job_id)

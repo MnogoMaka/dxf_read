@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import sys
 import threading
@@ -186,6 +187,7 @@ class CancelTests(unittest.TestCase):
 
     def test_job_is_abandoned_after_stall(self) -> None:
         scene = _Scene()
+        scene.dwgreader_chat_log = json.dumps([{"role": "user", "text": "вопрос"}], ensure_ascii=False)
         _bind(scene)
         job_id = scene_chat.begin_job(scene)
         scene.dwgreader_chat_busy = True

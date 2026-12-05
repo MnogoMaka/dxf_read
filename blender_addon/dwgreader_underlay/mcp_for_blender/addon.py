@@ -41,7 +41,7 @@ bl_info = {
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
 ADDON_PROTOCOL_VERSION = 13
-DWGREADER_MCP_BUILD = "2026-12-07.1"
+DWGREADER_MCP_BUILD = "2026-12-07.2"
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
