@@ -57,6 +57,9 @@ _DISABLED: set[str] = set()
 _TURN_STATE: dict[int, str] = {}
 _CANCEL = threading.Event()
 READ_TIMEOUT = 600.0
+HEADER_TIMEOUT = 90.0
+STREAM_DEADLINE = 600.0
+_BODY_POLL = 1.0
 RETRY_DELAYS = (0.5, 1.5, 4.0)
 RETRY_DEADLINE = 90.0
 _NO_RETRY_CODES = {
@@ -642,28 +645,75 @@ def _strip_replay_ids(items: list) -> None:
             item.pop("id", None)
 
 
-class _Watchdog:
-    """Закрывает сокет, когда пользователь останавливает ответ."""
+def _response_socket(response):
+    raw = getattr(getattr(response, "fp", None), "raw", None)
+    return getattr(raw, "_sock", None)
 
-    def __init__(self, response) -> None:
+
+def _cut_response(response) -> None:
+    """Закрывает сокет ответа. Если сокет не виден, закрывает сам ответ."""
+    sock = _response_socket(response)
+    try:
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+        else:
+            response.close()
+    except OSError:
+        try:
+            response.close()
+        except OSError:
+            pass
+
+
+def _arm_body_timeout(response) -> None:
+    """Короткий таймаут чтения: на Windows закрытие сокета не прерывает уже начатый recv."""
+    sock = _response_socket(response)
+    if sock is None:
+        return
+    try:
+        sock.settimeout(min(_BODY_POLL, float(READ_TIMEOUT)))
+    except OSError:
+        pass
+
+
+def _stream_lines(response, deadline: float):
+    """Строки тела. Тишина до дедлайна не обрывает ответ, отмена обрывает."""
+    if not hasattr(response, "readline"):
+        yield from response
+        return
+    while True:
+        if _CANCEL.is_set():
+            raise ChatError("Отменено", "cancelled")
+        if time.monotonic() >= deadline:
+            raise ChatError("Поток ответа длился слишком долго")
+        try:
+            line = response.readline()
+        except TimeoutError:
+            continue
+        except OSError as error:
+            if _CANCEL.is_set():
+                raise ChatError("Отменено", "cancelled") from error
+            raise
+        if not line:
+            return
+        yield line
+
+
+class _Watchdog:
+    """Закрывает сокет по отмене и по дедлайну потока."""
+
+    def __init__(self, response, deadline: float) -> None:
         self.response = response
+        self.deadline = deadline
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.wait(0.2):
-            if not _CANCEL.is_set():
+            if not _CANCEL.is_set() and time.monotonic() < self.deadline:
                 continue
-            try:
-                raw = getattr(getattr(self.response, "fp", None), "raw", None)
-                sock = getattr(raw, "_sock", None)
-                if sock is not None:
-                    sock.shutdown(socket.SHUT_RDWR)
-                else:
-                    self.response.close()
-            except OSError:
-                pass
+            _cut_response(self.response)
             return
 
     def stop(self) -> None:
@@ -728,7 +778,7 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
             method="POST",
         )
         try:
-            response = _urlopen(request, READ_TIMEOUT)
+            response = _urlopen(request, HEADER_TIMEOUT)
         except urllib.error.HTTPError as error:
             raw = error.read().decode("utf-8", "replace")
             code = _error_code(raw)
@@ -774,12 +824,19 @@ def _post(token: str, model: str, items: list, on_text=None, on_tool=None, on_su
             state = ""
         if state and "turn_state" not in _DISABLED:
             _TURN_STATE[_turn_index(items)] = state
-        watchdog = _Watchdog(response)
+        _arm_body_timeout(response)
+        deadline = time.monotonic() + min(STREAM_DEADLINE, float(READ_TIMEOUT))
+        watchdog = _Watchdog(response, deadline)
         try:
             with response:
                 try:
                     # Частичный failed/incomplete/truncated не повторяем: повтор затёр бы уже показанный текст.
-                    return _completed_response(response, on_text=on_text, on_tool=on_tool, on_summary=on_summary)
+                    return _completed_response(
+                        _stream_lines(response, deadline),
+                        on_text=on_text,
+                        on_tool=on_tool,
+                        on_summary=on_summary,
+                    )
                 except ChatError as error:
                     if _CANCEL.is_set() or error.code == "cancelled":
                         raise ChatError("Отменено", "cancelled") from error
@@ -1574,7 +1631,7 @@ def _post_completion(model: str, messages: list, api: dict) -> dict:
             waited = _pause_retry(attempt, None, waited, "Модель не ответила после нескольких попыток")
             attempt += 1
             continue
-        watchdog = _Watchdog(response)
+        watchdog = _Watchdog(response, time.monotonic() + float(timeout))
         try:
             with response:
                 raw = response.read().decode("utf-8", "replace")

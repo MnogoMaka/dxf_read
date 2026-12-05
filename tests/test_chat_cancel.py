@@ -78,7 +78,6 @@ class CancelTests(unittest.TestCase):
         self.assertIn("нескольких попыток", str(caught.exception))
         self.assertNotEqual(caught.exception.code, "cancelled")
 
-    @unittest.skip("этап 2.2")
     def test_stream_request_aborts_on_cancel(self) -> None:
         hold = threading.Event()
 
