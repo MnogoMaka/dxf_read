@@ -6871,7 +6871,7 @@ def scene_info_payload(name, objects) -> dict:
     return {
         "name": str(name or ""),
         "object_count": count,
-        "shown": 10,
+        "shown": len(listed),
         "truncated": count > 10,
         "objects": listed,
         "materials_count": len(seen),

@@ -13,6 +13,15 @@ class BuildingContractTests(unittest.TestCase):
         self.assertTrue(auto_building_foundation("footprint"))
         self.assertTrue(visible_in_underlay({"category": "building", "building_role": "footprint"}))
 
+    def test_porch_part_stays_visible_but_is_not_a_house(self) -> None:
+        record = {"category": "building", "building_role": "part", "dxf_layer": "Крыльца"}
+        self.assertEqual(building_admission("part", "building", "Крыльца"), "volume")
+        self.assertTrue(visible_in_underlay(record))
+        self.assertFalse(auto_building_foundation("part", "building", "Крыльца"))
+        canopy = {"category": "building", "building_role": "part", "dxf_layer": "Козырёк"}
+        self.assertTrue(visible_in_underlay(canopy))
+        self.assertFalse(auto_building_foundation("part", "building", "Козырёк"))
+
     def test_detail_and_part_stay_diagnostic(self) -> None:
         for role in ("detail", "part"):
             self.assertEqual(building_admission(role), "diagnostic")

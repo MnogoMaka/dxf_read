@@ -563,6 +563,7 @@ class ReplaceTests(unittest.TestCase):
                 {"dxf_layer": "1 ГП_Штриховки_АР", "category": "building", "building_role": "footprint", "vertices": triangle, "faces": [[0, 1, 2]]},
                 {"dxf_layer": "A-HATCH-WALL", "category": "building", "building_role": "detail", "vertices": triangle, "faces": [[0, 1, 2]]},
                 {"dxf_layer": "Внутреннее заполнение", "category": "building", "building_role": "part", "vertices": triangle, "faces": [[0, 1, 2]]},
+                {"dxf_layer": "Крыльца", "category": "building", "building_role": "part", "vertices": triangle, "faces": [[0, 1, 2]]},
                 {"dxf_layer": "Газон", "category": "green", "vertices": triangle, "faces": [[0, 1, 2]]},
             ],
         }), encoding="utf-8")
@@ -573,6 +574,9 @@ class ReplaceTests(unittest.TestCase):
         self.assertIn("Газон", layers)
         self.assertNotIn("A-HATCH-WALL", layers)
         self.assertNotIn("Внутреннее заполнение", layers)
+        self.assertIn("Крыльца", layers)
+        porch = next(obj for obj in bpy.data.objects if obj.get("dxf_layer") == "Крыльца")
+        self.assertEqual(porch.get("building_role"), "part")
 
     def test_split_modes_keep_details_out_and_counts_match(self) -> None:
         scene = self._scene()
@@ -636,6 +640,73 @@ class ReplaceTests(unittest.TestCase):
         self.assertEqual(other_house.marker, "other")
         self.assertFalse(any(str(obj.get("dxf_layer")) == "A-HATCH-WALL" for obj in bpy.data.objects))
         self.assertTrue(any(str(obj.get("dxf_layer")) == "Здание" for obj in bpy.data.objects))
+
+    def test_playground_spots_take_their_own_colors(self) -> None:
+        scene = self._scene()
+        triangle = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]]
+        self.json_path.write_text(json.dumps({
+            "root_collection": "SITE_UNDERLAY",
+            "layers": [
+                {
+                    "dxf_layer": "Детская площадка", "category": "pavement",
+                    "color": [0.5, 0.5, 0.5], "texture": "tile",
+                    "vertices": triangle, "faces": [[0, 1, 2]],
+                },
+                {
+                    "dxf_layer": "Спортивная площадка", "category": "pavement",
+                    "color": [0.5, 0.5, 0.5], "texture": "asphalt",
+                    "vertices": triangle, "faces": [[0, 1, 2]],
+                },
+                {
+                    "dxf_layer": "Площадка отдыха", "category": "pavement",
+                    "color": [0.4, 0.4, 0.4],
+                    "vertices": triangle, "faces": [[0, 1, 2]],
+                },
+                {
+                    "dxf_layer": "Техническая площадка", "category": "pavement",
+                    "color": [0.3, 0.3, 0.3],
+                    "vertices": triangle, "faces": [[0, 1, 2]],
+                },
+            ],
+        }), encoding="utf-8")
+        bpy.app = types.SimpleNamespace(background=True)
+        build_scene.build(self.json_path, scene=scene)
+        by_layer = {str(obj.get("dxf_layer")): obj for obj in bpy.data.objects}
+        children = by_layer["Детская площадка"]
+        sports = by_layer["Спортивная площадка"]
+        rest = by_layer["Площадка отдыха"]
+        technical = by_layer["Техническая площадка"]
+        self.assertEqual(children.data.materials[0].name, "MAT_playground_children")
+        self.assertEqual(sports.data.materials[0].name, "MAT_playground_sports")
+        self.assertEqual(tuple(children.color), (1.0, 0.85, 0.1, 1.0))
+        self.assertEqual(tuple(sports.color), (0.25, 0.55, 0.95, 1.0))
+        self.assertIsNone(children.get("texture"))
+        self.assertIsNone(sports.get("texture"))
+        self.assertNotEqual(children.data.materials[0].name, rest.data.materials[0].name)
+        self.assertEqual(tuple(rest.color), (0.4, 0.4, 0.4, 1.0))
+        self.assertEqual(tuple(technical.color), (0.3, 0.3, 0.3, 1.0))
+        self.assertIsNone(rest.get("building_role"))
+        self.assertIsNone(children.get("building_role"))
+
+    def test_playground_kind_paints_its_own_material(self) -> None:
+        scene = self._scene()
+        child = bpy.data.objects.new("ChildPad")
+        child.data = bpy.data.meshes.new("ChildMesh")
+        sport = bpy.data.objects.new("SportPad")
+        sport.data = bpy.data.meshes.new("SportMesh")
+        shared = build_scene.ensure_material("playground_children", [1.0, 0.85, 0.1], scene=scene)
+        child.data.materials.append(shared)
+        sport.data.materials.append(shared)
+        build_scene.paint_playground_object(child, "children", scene)
+        build_scene.paint_playground_object(sport, "sports", scene)
+        self.assertEqual(child.data.materials[0].name, "MAT_playground_children")
+        self.assertEqual(sport.data.materials[0].name, "MAT_playground_sports")
+        self.assertIsNot(child.data.materials[0], sport.data.materials[0])
+        self.assertEqual(tuple(child.color), (1.0, 0.85, 0.1, 1.0))
+        self.assertEqual(tuple(sport.color), (0.25, 0.55, 0.95, 1.0))
+        self.assertEqual(child.get("playground_kind"), "children")
+        self.assertEqual(sport.get("playground_kind"), "sports")
+        self.assertEqual(tuple(shared.diffuse_color)[:3], (1.0, 0.85, 0.1))
 
 
 if __name__ == "__main__":

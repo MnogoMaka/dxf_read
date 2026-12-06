@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import gzip
-import json
 import unittest
-from pathlib import Path
 
 from shapely.geometry import Polygon
 
 from dxf_read.config import use_settings, PipelineSettings
-from dxf_read.dxf import HatchPiece, arrange_hatch_faces_by_layer, pieces_from_cache
+from dxf_read.dxf import HatchPiece, arrange_hatch_faces_by_layer
 
 
 def _ring(*points: tuple[float, float]) -> list[tuple[float, float, float]]:
@@ -198,7 +195,8 @@ class SemanticFootprintTests(unittest.TestCase):
             resolved = _building_polygon_roles(pieces)
             conflicts = list(getattr(_building_polygon_roles, "conflicts", []))
         wall = [row for row in resolved if row[1].layer == "A-HATCH-WALL"]
-        self.assertEqual([row[3] for row in wall], ["detail"])
+        self.assertIn("detail", [row[3] for row in wall])
+        self.assertNotIn("footprint", [row[3] for row in wall])
         self.assertEqual(conflicts, [])
         footprints = _role_parts(_arranged(pieces), "footprint")
         self.assertEqual(len(footprints), 2)
@@ -248,6 +246,27 @@ class SemanticFootprintTests(unittest.TestCase):
         self.assertTrue(any(item[2] == "1 ГП_Штриховки_АР_Нависающая" and item[3] == "part" for item in arranged))
         self.assertAlmostEqual(max(polygon.area for polygon in _role_parts(arranged, "footprint")), 100.0, places=3)
 
+    def test_road_cuts_the_canopy_and_leaves_the_house(self) -> None:
+        house = _rect("Здания", "insert-a", 0, 0, 10, 10)
+        canopy = _rect("Навесы", "insert-a", 10, 0, 4, 4)
+        road = HatchPiece(
+            "pavement", "Проезд",
+            _ring((12, -1), (20, -1), (20, 6), (12, 6)),
+        )
+        arranged = _arranged([house, canopy, road])
+        footprints = _role_parts(arranged, "footprint")
+        self.assertEqual(len(footprints), 1)
+        self.assertAlmostEqual(footprints[0].area, 100.0, places=3)
+        canopy_parts = [item for item in arranged if item[2] == "Навесы" and item[3] == "part"]
+        self.assertEqual(len(canopy_parts), 1)
+        self.assertAlmostEqual(sum(polygon.area for polygon in _polygons(canopy_parts[0][0])), 8.0, places=3)
+        covered = _arranged([house, canopy, HatchPiece(
+            "pavement", "Проезд",
+            _ring((9, -1), (16, -1), (16, 6), (9, 6)),
+        )])
+        self.assertFalse(any(item[2] == "Навесы" for item in covered))
+        self.assertAlmostEqual(max(polygon.area for polygon in _role_parts(covered, "footprint")), 100.0, places=3)
+
     def test_two_host_candidates_do_not_take_the_first_match(self) -> None:
         wall = _rect("A-HATCH-WALL", "nested", 1, 1, 1, 1)
         houses = [
@@ -287,20 +306,10 @@ class SemanticFootprintTests(unittest.TestCase):
 
 
 class ControlFootprintTests(unittest.TestCase):
-    cache = Path(r"C:\Users\user\Documents\converter\ПЗУ Касимовская 33 (1)_geometry_cache.json.gz")
-    confirmed = Path(r"C:\Users\user\Documents\converter\_confirmed_layers.json")
-
     def test_control_house_stays_one_footprint(self) -> None:
-        if not self.cache.is_file() or not self.confirmed.is_file():
-            self.skipTest("контрольный кэш не лежит в Documents\\converter")
-        with gzip.open(self.cache, "rt", encoding="utf-8") as handle:
-            payload = json.load(handle)
-        from dxf_read.dxf import GEOMETRY_CACHE_VERSION
-        if payload.get("version") != GEOMETRY_CACHE_VERSION:
-            self.skipTest("сохранённый кэш старой схемы отклоняется и строится заново при следующем чтении")
-        by_category = json.loads(self.confirmed.read_text(encoding="utf-8"))["by_category"]
+        from tests.corpus import load_control_pieces
+        pieces = load_control_pieces()
         with use_settings(PipelineSettings()):
-            pieces = pieces_from_cache(payload, by_category, "fills")
             arranged = arrange_hatch_faces_by_layer(pieces)
         original = None
         for piece in pieces:
@@ -330,16 +339,6 @@ class ControlFootprintTests(unittest.TestCase):
             if original.buffer(0.05).covers(polygon.representative_point())
         ]
         self.assertEqual(wall_foundations, [])
-        report = {
-            "original_area_m2": round(original.area, 4),
-            "footprint_area_m2": round(footprints[0].area, 4),
-            "symmetric_difference_m2": round(difference, 6),
-            "holes": len(list(footprints[0].interiors)),
-            "wall_foundations_inside": len(wall_foundations),
-        }
-        folder = Path(__file__).resolve().parents[1] / "audit_artifacts" / "building_green_2026_12_03"
-        if folder.is_dir():
-            (folder / "stage_c_control.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

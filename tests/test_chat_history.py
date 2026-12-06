@@ -137,6 +137,11 @@ class HistoryTests(unittest.TestCase):
         parts = scene_chat.user_parts("смотри", [missing])
         blob = json.dumps(parts, ensure_ascii=False)
         self.assertIn("Не удалось приложить фото", blob)
+        self.assertEqual(blob.count("Не удалось приложить фото"), 1)
+        again = scene_chat.user_parts("смотри", missing)
+        self.assertEqual(json.dumps(again, ensure_ascii=False).count("Не удалось приложить фото"), 1)
+        empty = json.dumps(scene_chat.user_parts("", None), ensure_ascii=False)
+        self.assertNotIn("Смотри приложенное фото", empty)
 
     def test_attachment_is_copied(self) -> None:
         source = (ADDON / "chat_view.py").read_text(encoding="utf-8")
@@ -171,6 +176,16 @@ class HistoryTests(unittest.TestCase):
         self.assertIsInstance(output, str)
         self.assertIn("слишком большой", output)
         self.assertNotIn("base64", output)
+        gone = str(Path(self.tmp.name) / "gone.png")
+        missing = scene_chat._tool_output("снимок", gone)
+        self.assertIn("Не удалось приложить фото", missing)
+        messages = scene_chat._completion_messages(
+            [{"role": "assistant", "text": "смотрю", "call_ids": ["c1"]},
+             {"role": "tool", "text": "look", "name": "look", "call_id": "c1", "output": "ок", "image": gone}],
+            "",
+            None,
+        )
+        self.assertIn("Не удалось приложить фото", json.dumps(messages, ensure_ascii=False))
 
     def test_failed_send_does_not_duplicate_message(self) -> None:
         scene = _Scene()

@@ -76,6 +76,10 @@ class PlaygroundTypeTests(unittest.TestCase):
             "_play_assets", "_play_items", "_on_playground_type",
             globals_={
                 "_assets": lambda _context, _family: self.assets,
+                "playground_assets_for_kind": lambda assets, kind: [
+                    asset for asset in assets
+                    if str(asset.get("playground_type") or "") == str(kind or "")
+                ],
                 "PlacementError": RuntimeError,
                 "_schedule_play_refill": lambda _context: None,
             },
@@ -178,6 +182,12 @@ class PlaygroundScaleTests(unittest.TestCase):
         self.assertEqual(validated, [obj])
         self.assertEqual(len(statuses), 1)
         self.assertIn("зона безопасности", statuses[0])
+
+
+class PlaygroundTypePaintTests(unittest.TestCase):
+    def test_type_switch_does_not_repaint_zones(self) -> None:
+        body = SOURCE.read_text(encoding="utf-8").split("def _on_playground_type", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("_paint", body)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,34 @@ class FootprintRuleTests(unittest.TestCase):
         self.assertTrue(obstacles.blocks(on_house, "tree"))
         self.assertTrue(obstacles.blocks(on_house, "bush"))
 
+    def test_selected_polygon_is_ground_for_bushes_and_trees(self) -> None:
+        chosen = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+        neighbor = [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0)]
+        obstacles = PlantObstacles([], [chosen, neighbor])
+        inside = oriented_square((5.0, 5.0), 2.0, 0.0)
+        spill = oriented_square((10.0, 5.0), 2.0, 0.0)
+        on_neighbor = oriented_square((15.0, 5.0), 2.0, 0.0)
+        self.assertTrue(obstacles.blocks(inside, "bush"))
+        self.assertTrue(obstacles.blocks(inside, "tree", avoid_ground=True))
+        allowed = obstacles.allowing([chosen])
+        self.assertFalse(allowed.blocks(inside, "bush"))
+        self.assertFalse(allowed.blocks(inside, "tree", avoid_ground=True))
+        self.assertTrue(allowed.blocks(spill, "bush"))
+        self.assertTrue(allowed.blocks(on_neighbor, "bush"))
+        self.assertTrue(allowed.blocks(on_neighbor, "tree", avoid_ground=True))
+
+    def test_selected_host_still_stops_at_the_building(self) -> None:
+        lawn = [[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]]
+        house = [[(8.0, 8.0), (12.0, 8.0), (12.0, 12.0), (8.0, 12.0)]]
+        obstacles = PlantObstacles(house, [], lawn)
+        on_open = oriented_square((2.0, 2.0), 2.0, 0.0)
+        on_house = oriented_square((10.0, 10.0), 2.0, 0.0)
+        allowed = obstacles.allowing(lawn)
+        self.assertTrue(obstacles.blocks(on_open, "tree"))
+        self.assertFalse(allowed.blocks(on_open, "tree"))
+        self.assertTrue(allowed.blocks(on_house, "tree"))
+        self.assertTrue(allowed.blocks(on_house, "bush"))
+
 
 class PlanSizeTests(unittest.TestCase):
     def test_scale_multiplies_the_measured_side(self) -> None:

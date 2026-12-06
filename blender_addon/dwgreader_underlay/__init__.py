@@ -716,11 +716,14 @@ class DWGREADER_OT_install_deps(Operator):
         return _start_process(self, context, command, cwd=vendor.parent, env=os.environ.copy(), title="Установка библиотек…")
 
     def modal(self, context, event):
-        return _poll_process(
+        result = _poll_process(
             self, context, event,
             on_ok="Библиотеки установлены",
             on_err="Не удалось установить библиотеки",
         )
+        if result == {"FINISHED"}:
+            chatgpt_auth.ensure_vendor_path()
+        return result
 
     def _stop(self, context, kill: bool) -> None:
         _stop_process(self, context, kill)
@@ -2690,8 +2693,8 @@ def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_mes
         scene.dwgreader_build_seconds = max(clock.time() - _BUILD_STARTED, 0.0) if _BUILD_STARTED else 0.0
         scene.dwgreader_step = 3
         status = f"Готово: объектов в сцене {count}"
-        if pruned[0] or pruned[2] > 1:
-            status = f"{status}. Убрано мелких чертежей {pruned[0]}, крупных осталось {pruned[2]}"
+        if pruned[1]:
+            status = f"{status}. Убраны мелкие чертежи: {pruned[1]}"
         if placed:
             status = f"{status}. {placed}"
         scene.dwgreader_status = _fit_status(status)
@@ -2705,23 +2708,24 @@ def _schedule_underlay_replace(scene_name: str, json_path: str | None, empty_mes
 
 
 def _prune_small_sheets(scene) -> tuple[int, int, int]:
-    """Мелкие чертежи до расстановки. Возвращает (групп убрано, объектов убрано, групп осталось)."""
-    if not bool(getattr(scene, "dwgreader_auto_prune_sheets", False)):
-        return (0, 0, 0)
+    """Убирает чертежи, в которых объектов меньше 75% от самого большого.
+
+    Возвращает (сколько групп убрано, сколько объектов убрано, групп на листе).
+    """
     root = owned_collection(UNDERLAY_ROOT, scene)
     if root is None:
         return (0, 0, 0)
     groups = sheet_groups(root, float(getattr(scene, "dwgreader_sheet_gap", SHEET_GAP_M)))
+    if not bool(getattr(scene, "dwgreader_auto_prune_sheets", True)):
+        return (0, 0, len(groups))
     if len(groups) < 2:
         return (0, 0, len(groups))
     from .placement_math import small_sheet_indexes
 
-    drop_at = small_sheet_indexes([len(group) for group in groups])
-    kept = len(groups) - len(drop_at)
-    if not drop_at:
-        return (0, 0, kept)
-    removed = drop_objects([obj for index in drop_at for obj in groups[index]], root)
-    return (len(drop_at), removed, kept)
+    drop_at = set(small_sheet_indexes([len(group) for group in groups]))
+    victims = [obj for index, group in enumerate(groups) if index in drop_at for obj in group]
+    removed = drop_objects(victims, root) if victims else 0
+    return (len(drop_at), removed, len(groups))
 
 
 def _stage_underlay_for(json_path: Path, scene):
@@ -2901,7 +2905,7 @@ def register() -> None:
     )
     bpy.types.Scene.dwgreader_auto_prune_sheets = BoolProperty(
         name="Убрать мелкие чертежи",
-        description="До расстановки удалить чертежи, в которых объектов меньше 75% от самого большого. Близкие по числу объектов остаются на выбор",
+        description="Удалить чертежи, в которых объектов меньше 75% от самого большого. Самый большой чертёж остаётся",
         default=True,
     )
     bpy.types.Scene.dwgreader_skip_small_buildings = BoolProperty(

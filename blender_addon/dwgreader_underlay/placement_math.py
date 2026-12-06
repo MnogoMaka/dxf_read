@@ -81,16 +81,20 @@ def mesh_plan_side(vertices: list[tuple[float, float, float]]) -> float:
     return max(max(xs) - min(xs), max(ys) - min(ys))
 
 
-def areas_to_square_meters(areas: list[float], longer_sides: list[float]) -> list[float]:
-    """Площади контуров в м². Один множитель на все пятна плана.
+def areas_to_square_meters(
+    areas: list[float],
+    longer_sides: list[float],
+    meters_per_unit: float = 1.0,
+) -> list[float]:
+    """Площади в м²: площадь единиц чертежа умножается на квадрат явного масштаба.
 
-    Длинная сторона больше 2000 единиц сцены — чертёж ещё в миллиметрах.
+    Подложка уже хранит метры, поэтому по умолчанию множитель 1.
+    Длина стороны масштаб не выбирает. longer_sides оставлен для прежних вызовов.
     """
+    del longer_sides
     if not areas:
         return []
-    sides = [float(side) for side in longer_sides]
-    median = sorted(sides)[len(sides) // 2] if sides else 0.0
-    factor = 1e-6 if median > 2000.0 else 1.0
+    factor = float(meters_per_unit) ** 2
     return [max(float(area), 0.0) * factor for area in areas]
 
 
@@ -426,11 +430,13 @@ def minimum_rectangle(points: list[tuple[float, float]]) -> tuple[float, float, 
 
 
 def is_playground_layer(name: str) -> bool:
-    """Покрытие площадки: в имени есть площадка, игровая, спорт или резина, и нет ТБО."""
+    """Игровая, спортивная площадка или резиновая крошка. Отдых, техника и одно слово «площадка» — не она."""
     text = str(name or "").casefold()
-    if "тбо" in text:
+    if "тбо" in text or "техн" in text or "отдых" in text:
         return False
-    return "площад" in text or "игров" in text or "спорт" in text or "резин" in text
+    if "игров" in text or "спорт" in text or "резин" in text:
+        return True
+    return "дет" in text and "площад" in text
 
 
 def playground_fill_kind(name: str) -> str:
@@ -445,6 +451,12 @@ def scale_clearance(clearance, factor: float) -> tuple[float, float, float, floa
     return (float(front) * value, float(back) * value, float(left) * value, float(right) * value)
 
 
+def playground_assets_for_kind(assets, kind: str) -> list:
+    """Только модели выбранного типа. Детские и спортивные в одном списке не остаются."""
+    chosen = str(kind or "")
+    return [asset for asset in assets if str(asset.get("playground_type") or "") == chosen]
+
+
 def auto_playground_kinds(names: list[str], mode: str, seed: int) -> list[str]:
     """Тип каждого полигона. Случайный выбор повторяется при том же сиде и не смотрит на имя."""
     choice = str(mode or "random")
@@ -457,12 +469,11 @@ def auto_playground_kinds(names: list[str], mode: str, seed: int) -> list[str]:
 
 
 def is_playground_surface(name: str, texture: str = "") -> bool:
-    """Площадка по имени или по резиновому покрытию. ТБО не берём."""
-    if "тбо" in str(name or "").casefold():
+    """Назначение площадки отдельно от материала. Подтверждённый нерезиновый материал важнее имени."""
+    material = str(texture or "")
+    if material and material != "rubber":
         return False
-    if is_playground_layer(name):
-        return True
-    return str(texture or "") == "rubber"
+    return is_playground_layer(name)
 
 
 def blocks_playground(
@@ -1074,6 +1085,16 @@ def footprints_overlap_too_much(left, right, limit: float = PLANT_OVERLAP_LIMIT)
     return footprint_overlap_fraction(left, right) > float(limit)
 
 
+def _cut_ground(geometry, ground):
+    """Убирает из препятствия землю, на которую ставят. Пустой остаток — не препятствие."""
+    if geometry is None or ground is None:
+        return geometry
+    remain = geometry.difference(ground)
+    if remain.is_empty or float(getattr(remain, "area", 0.0) or 0.0) <= 0.0:
+        return None
+    return remain
+
+
 def _unite_rings(rings: list[list[tuple[float, float]]]):
     _point, _polygon, unary_union, _prep = _shapely()
     polygons = []
@@ -1111,6 +1132,27 @@ class PlantObstacles:
         self._buildings = prep(self.buildings) if self.buildings is not None else None
         self._pavements = prep(self.pavements) if self.pavements is not None else None
         self._hosts = prep(self.hosts) if self.hosts is not None else None
+
+    def allowing(self, rings: list[list[tuple[float, float]]] | None):
+        """Копия, где эти кольца — земля выбранной зоны, а не покрытие и не полигон под домом.
+
+        Здания не вычитаются: и дерево, и куст по-прежнему не сажаются на дом.
+        Соседнее покрытие и чужой полигон под домом остаются запретом.
+        """
+        ground = _unite_rings(list(rings or []))
+        if ground is None:
+            return self
+        pavements = _cut_ground(self.pavements, ground)
+        hosts = _cut_ground(self.hosts, ground)
+        opened = PlantObstacles.__new__(PlantObstacles)
+        _point, _polygon, _union, prep = _shapely()
+        opened.buildings = self.buildings
+        opened.pavements = pavements
+        opened.hosts = hosts
+        opened._buildings = self._buildings
+        opened._pavements = prep(pavements) if pavements is not None else None
+        opened._hosts = prep(hosts) if hosts is not None else None
+        return opened
 
     def _hits(self, geometry, prepared, quad: list[tuple[float, float]]) -> bool:
         if geometry is None or prepared is None:

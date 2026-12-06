@@ -2461,6 +2461,7 @@ def place_auto_buildings(context) -> str:
     root = owned_collection(ROOT_NAME, scene)
     if root is None:
         return ""
+    units_known = str(root.get("units") or "unknown") == "meters"
 
     from .placement_math import areas_to_square_meters, footprint_longer_side
 
@@ -2525,6 +2526,8 @@ def place_auto_buildings(context) -> str:
         except (AttributeError, ReferenceError):
             logging.warning("Не удалось выделить поставленный дом", exc_info=True)
     note = f"здания {made}"
+    if not units_known:
+        note += ", контур взят как есть: единицы чертежа не заданы"
     if skipped:
         note += f", мельче порога {skipped}"
     if failed:

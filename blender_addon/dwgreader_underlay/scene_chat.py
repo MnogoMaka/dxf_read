@@ -1128,11 +1128,19 @@ def _data_url(path: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"
 
 
-def _attached_urls(images: list | None) -> tuple[str, list[str]]:
+def _image_list(images) -> list:
+    if not images:
+        return []
+    if isinstance(images, str):
+        return [images]
+    return list(images)
+
+
+def _attached_urls(images) -> tuple[str, list[str]]:
     """Подпись и ссылки. Пропавший файл упоминается один раз на сообщение."""
     missing = False
     urls: list[str] = []
-    for path in images or []:
+    for path in _image_list(images):
         raw = str(path or "")
         if not raw:
             continue
@@ -1153,8 +1161,6 @@ def user_parts(text: str, images: list | None = None) -> list:
         caption = "Смотри приложенное фото."
     if note:
         caption = f"{caption}\n{note}".strip()
-    if not caption:
-        caption = note or "Смотри приложенное фото."
     parts: list[dict] = [{"type": "input_text", "text": caption}]
     for url in urls:
         parts.append({"type": "input_image", "image_url": url})
@@ -1866,8 +1872,10 @@ MAX_TOOL_IMAGE_BYTES = 4_000_000
 
 
 def _tool_output(text: str, image_path: str) -> str | list:
-    if not image_path or not Path(image_path).is_file():
+    if not image_path:
         return text
+    if not Path(image_path).is_file():
+        return f"{text}\n{_PHOTO_MISSING}".strip() if text else _PHOTO_MISSING
     if Path(image_path).stat().st_size > MAX_TOOL_IMAGE_BYTES:
         return "[снимок не приложен: слишком большой файл]"
     encoded = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
@@ -1966,8 +1974,6 @@ def _completion_user_content(text: str, images: list | None):
         caption = "Смотри приложенное фото."
     if note:
         caption = f"{caption}\n{note}".strip()
-    if not caption:
-        caption = note or "Смотри приложенное фото."
     parts: list[dict] = [{"type": "text", "text": caption}]
     for url in urls:
         parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -2026,7 +2032,7 @@ def _completion_messages(history: list, user_text: str, user_images: list | None
                 "content": output_text,
             })
             shot = str(tool.get("image") or "")
-            if shot and Path(shot).is_file():
+            if shot:
                 messages.append({
                     "role": "user",
                     "content": _completion_user_content("Снимок вьюпорта.", [shot]),
@@ -2546,7 +2552,14 @@ def _acquire_chats_lock(folder: Path):
             return os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_RDWR)
         except FileExistsError:
             if time.monotonic() >= deadline:
-                return None
+                try:
+                    lock.unlink()
+                except OSError:
+                    return None
+                try:
+                    return os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                except (FileExistsError, OSError):
+                    return None
             time.sleep(0.02)
         except OSError:
             return None

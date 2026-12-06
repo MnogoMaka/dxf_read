@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import time
 from math import hypot, pi, tau
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from .placement_math import (
     minimum_rectangle,
     playground_clearance,
     auto_playground_kinds,
+    playground_assets_for_kind,
     play_group,
     mirrored_keep_from,
     orientation_angle,
@@ -150,7 +152,7 @@ def _assets(context, family: str) -> list[dict]:
 
 def _play_assets(context, kind: str | None = None) -> list[dict]:
     playground_type = kind or str(getattr(context.scene, "dwgreader_playground_type", "children") or "children")
-    return [asset for asset in _assets(context, "playground") if asset.get("playground_type") == playground_type]
+    return playground_assets_for_kind(_assets(context, "playground"), playground_type)
 
 
 def _on_playground_type(_scene, context) -> None:
@@ -810,7 +812,11 @@ _PLANT_PENDING = False
 _PLANT_AGAIN = False
 _PLANT_UI_SEEN = False
 _PLANT_TARGETS: list[str] = []
-_PLANT_REQUEST: dict = {"names": None, "lawns": False}
+_PLANT_REQUEST: dict = {"names": None, "lawns": False, "seed": None, "generation": 0}
+_PLANT_GENERATION = 0
+_PLANT_INTERVAL = 0.2
+_PLANT_WAIT_LIMIT = 300.0
+_PLANT_WAIT_STARTED = 0.0
 _PLANT_SCOPE = "zone"
 _PLAY_LOCK = False
 _PLAY_PENDING = False
@@ -1066,6 +1072,19 @@ def _existing_footprints(context, skip_keys: set[str]) -> OccupiedFootprints:
     return occupied
 
 
+def _zone_ground_rings(vertices, faces) -> list[list[tuple[float, float]]]:
+    """Кольца полигона, на который ставят. Это земля зоны, а не чужое покрытие."""
+    rings: list[list[tuple[float, float]]] = []
+    for face in faces:
+        ring = []
+        for index in face:
+            point = vertices[int(index)]
+            ring.append((float(point[0]), float(point[1])))
+        if len(ring) >= 3:
+            rings.append(ring)
+    return rings
+
+
 def _run_plantings(
     context,
     only: bpy.types.Object | None = None,
@@ -1073,6 +1092,7 @@ def _run_plantings(
     occupied: OccupiedFootprints | None = None,
     obstacles: PlantObstacles | None = None,
     targets: list | None = None,
+    seed: int | None = None,
 ) -> tuple[int, str]:
     """Копии моделей, как у лавок. Геоноды в окне Blender оставляли слой пустым.
 
@@ -1086,7 +1106,11 @@ def _run_plantings(
         zones = _selected_zones(context, only=only, allow_layer_fallback=allow_layer_fallback)
     density = float(context.scene.dwgreader_density) / 100.0
     share = float(context.scene.dwgreader_tree_share) / 100.0
-    seed = int(context.scene.dwgreader_seed)
+    if seed is None:
+        seed = int(context.scene.dwgreader_seed)
+    else:
+        seed = int(seed)
+    explicit = targets is not None
     tree_assets = _assets(context, "tree")
     bush_assets = _assets(context, "bush")
     tree_choice = str(getattr(context.scene, "dwgreader_tree_model", "tree_01") or "tree_01")
@@ -1124,6 +1148,9 @@ def _run_plantings(
         _replace_owned(collection, key)
         if count <= 0:
             continue
+        zone_obstacles = obstacles
+        if explicit:
+            zone_obstacles = obstacles.allowing(_zone_ground_rings(vertices, faces))
         # Запас точек на отказы. Первые count совпадают с прежней выборкой того же сида.
         points = scatter_points(vertices, faces, count * PLANT_ATTEMPTS, seed)
         if not points:
@@ -1150,7 +1177,7 @@ def _run_plantings(
                 cursor += 1
                 yaw = rng.random() * tau
                 quad = plant_footprint((point[0], point[1]), plan_side, yaw, scale)
-                if obstacles.blocks(quad, str(asset.get("family") or ""), avoid_ground=avoid_ground):
+                if zone_obstacles.blocks(quad, str(asset.get("family") or ""), avoid_ground=avoid_ground):
                     continue
                 if occupied.blocks(quad):
                     continue
@@ -1194,8 +1221,8 @@ def _run_plantings(
 
 
 def _on_plant_update(self, context):
-    global _PLANT_PENDING, _PLANT_AGAIN, _PLANT_REQUEST
-    if not _PLANT_UI_SEEN or context is None or _busy(context):
+    global _PLANT_GENERATION, _PLANT_REQUEST, _PLANT_WAIT_STARTED
+    if not _PLANT_UI_SEEN or context is None:
         return
     scene = getattr(context, "scene", None)
     if scene is None:
@@ -1207,51 +1234,146 @@ def _on_plant_update(self, context):
             return
         targets = _plant_target_objects(context, remember=True)
         if not targets:
-            _status(context, "Выделите полигоны подложки")
+            if not _busy(context):
+                _status(context, "Выделите полигоны подложки")
             return
         pending_names = [obj.name for obj in targets]
-    _PLANT_REQUEST = {"names": pending_names, "lawns": all_lawns}
+    _PLANT_WAIT_STARTED = 0.0
+    _PLANT_GENERATION += 1
+    _PLANT_REQUEST = {
+        "names": pending_names,
+        "lawns": all_lawns,
+        "seed": int(scene.dwgreader_seed),
+        "generation": _PLANT_GENERATION,
+    }
+    _arm_plant_timer()
+
+
+def _arm_plant_timer() -> None:
+    """Ставит таймер. Если он уже стоит — запрос заберёт текущий вызов."""
+    global _PLANT_PENDING, _PLANT_AGAIN
     if _PLANT_LOCK:
         _PLANT_AGAIN = True
         return
-    if _PLANT_PENDING:
+    try:
+        registered = bpy.app.timers.is_registered(_plant_timer)
+    except Exception:
+        registered = False
+    if registered:
+        _PLANT_PENDING = True
         return
     _PLANT_PENDING = True
-
-    def _later():
-        global _PLANT_LOCK, _PLANT_PENDING, _PLANT_AGAIN
+    try:
+        bpy.app.timers.register(_plant_timer, first_interval=_PLANT_INTERVAL)
+    except Exception as exc:
         _PLANT_PENDING = False
-        current = bpy.context
-        if current is None or _PLANT_LOCK or _busy(current):
-            return None
-        request = _PLANT_REQUEST
-        _PLANT_LOCK = True
-        try:
-            if request["lawns"]:
-                note = _replant_lawns(current)
-            else:
-                objects = []
-                for name in request["names"] or []:
-                    obj = bpy.data.objects.get(name)
-                    if _is_plant_zone(obj):
-                        objects.append(obj)
-                if not objects:
-                    _status(current, "Выделите полигоны подложки")
-                    return None
-                _count, note = _run_plantings(current, targets=objects)
-            _status(current, note)
-        except PlacementError as exc:
-            _status(current, str(exc))
-        except Exception as exc:
-            _status(current, f"Посадки: {exc}")
-        finally:
-            _PLANT_LOCK = False
-            if _PLANT_AGAIN:
-                _PLANT_AGAIN = False
-                _on_plant_update(None, current)
-        return None
+        print(f"Посадки: таймер не запустился: {exc}")
 
-    bpy.app.timers.register(_later, first_interval=0.2)
+
+def _plant_timer():
+    global _PLANT_LOCK, _PLANT_PENDING, _PLANT_AGAIN, _PLANT_WAIT_STARTED
+    current = bpy.context
+    if _PLANT_LOCK:
+        _PLANT_AGAIN = True
+        _PLANT_PENDING = True
+        return _PLANT_INTERVAL
+    if current is None or _busy(current):
+        now = time.monotonic()
+        if not _PLANT_WAIT_STARTED:
+            _PLANT_WAIT_STARTED = now
+        if now - _PLANT_WAIT_STARTED < _PLANT_WAIT_LIMIT:
+            _PLANT_PENDING = True
+            return _PLANT_INTERVAL
+        _PLANT_PENDING = False
+        if current is not None:
+            _status(current, "Посадки: не дождались окончания операции")
+        return None
+    _PLANT_PENDING = False
+    _PLANT_WAIT_STARTED = 0.0
+    request = dict(_PLANT_REQUEST)
+    _PLANT_LOCK = True
+    note = None
+    error = ""
+    try:
+        note = _apply_plant_request(current, request)
+    except PlacementError as exc:
+        error = str(exc)
+    except Exception as exc:
+        error = f"Посадки: {exc}"
+    finally:
+        _PLANT_LOCK = False
+        newer = _PLANT_AGAIN or _PLANT_REQUEST.get("generation") != request.get("generation")
+        _PLANT_AGAIN = False
+    if newer:
+        _PLANT_PENDING = True
+        if error:
+            _status(current, error)
+        return _PLANT_INTERVAL
+    if error:
+        _status(current, error)
+        return None
+    if note is None:
+        return None
+    _status(current, note)
+    _refresh_plant_view(current)
+    return None
+
+
+def _apply_plant_request(context, request) -> str | None:
+    stored = request.get("seed")
+    seed = int(context.scene.dwgreader_seed if stored is None else stored)
+    if request.get("lawns"):
+        return _replant_lawns(context, seed=seed)
+    objects = []
+    for name in request.get("names") or []:
+        obj = bpy.data.objects.get(name)
+        if _is_plant_zone(obj):
+            objects.append(obj)
+    if not objects:
+        _status(context, "Выделите полигоны подложки")
+        return None
+    _count, note = _run_plantings(context, targets=objects, seed=seed)
+    return note
+
+
+def _refresh_plant_view(context) -> None:
+    """Обновляет сцену после посадок. Ошибка обновления не отменяет результат."""
+    try:
+        view_layer = getattr(context, "view_layer", None)
+        if view_layer is not None and hasattr(view_layer, "update"):
+            view_layer.update()
+        screen = getattr(context, "screen", None)
+        if screen is not None:
+            for area in screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception as exc:
+        print(f"Посадки: не удалось обновить вид: {exc}")
+    try:
+        bpy.ops.ed.undo_push(message="Посадки")
+    except Exception as exc:
+        print(f"Посадки: не удалось добавить шаг отмены: {exc}")
+
+
+def _on_plant_load(_dummy) -> None:
+    """Загрузка файла снимает таймеры Blender: не оставляем зависший _PLANT_PENDING."""
+    global _PLANT_LOCK, _PLANT_PENDING, _PLANT_AGAIN, _PLANT_WAIT_STARTED
+    try:
+        if bpy.app.timers.is_registered(_plant_timer):
+            bpy.app.timers.unregister(_plant_timer)
+    except Exception:
+        pass
+    _PLANT_LOCK = False
+    _PLANT_PENDING = False
+    _PLANT_AGAIN = False
+    _PLANT_WAIT_STARTED = 0.0
+
+
+try:
+    _on_plant_load = bpy.app.handlers.persistent(_on_plant_load)
+except Exception:
+    pass
+
 
 
 def note_play_scope(scope: str) -> None:
@@ -1314,7 +1436,7 @@ def _zone_key_for(context, obj) -> str | None:
     return key
 
 
-def _plant_objects(context, objects) -> tuple[int, int, bool]:
+def _plant_objects(context, objects, seed: int | None = None) -> tuple[int, int, bool]:
     """Сажает полигоны одним проходом: общий след и одни препятствия на всех.
 
     В след заранее попадают только растения чужих зон — те, что проход не снимает.
@@ -1342,6 +1464,7 @@ def _plant_objects(context, objects) -> tuple[int, int, bool]:
                 allow_layer_fallback=False,
                 occupied=occupied,
                 obstacles=obstacles,
+                seed=seed,
             )
         except PlacementError:
             continue
@@ -1352,7 +1475,7 @@ def _plant_objects(context, objects) -> tuple[int, int, bool]:
     return total, used, clamped
 
 
-def _replant_lawns(context) -> str:
+def _replant_lawns(context, seed: int | None = None) -> str:
     """Заново ставит деревья и кусты на каждый газон подложки."""
     root = _scene_collection(UNDERLAY_NAME)
     if root is None:
@@ -1362,7 +1485,7 @@ def _replant_lawns(context) -> str:
         if obj.type == "MESH" and str(obj.get("category") or "") == "green"
         and getattr(obj, "data", None) is not None and obj.data.polygons
     ]
-    total, used, clamped = _plant_objects(context, lawns)
+    total, used, clamped = _plant_objects(context, lawns, seed=seed)
     if used <= 0:
         raise PlacementError("В подложке нет газонов")
     text = f"Посадки: {total} шт. на газонах {used}"
@@ -1964,14 +2087,47 @@ def _keep_playground_selected(context, targets) -> None:
         _select_only(context, alive)
 
 
+def _manual_play_kind(context) -> str:
+    kind = str(getattr(getattr(context, "scene", None), "dwgreader_playground_type", "children") or "children")
+    return kind if kind in {"children", "sports"} else "children"
+
+
+def _manual_zone_meshes(context) -> list:
+    """Выделенный полигон подложки. Имя слоя не обязано быть площадкой."""
+    found = []
+    seen: set[str] = set()
+    for obj in _underlay_selection(context):
+        if obj is None or obj.type != "MESH" or _placement_source(obj):
+            continue
+        data = getattr(obj, "data", None)
+        if data is None or not getattr(data, "polygons", None):
+            continue
+        try:
+            name = obj.name
+        except ReferenceError:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        found.append(obj)
+    return found
+
+
+def _paint_manual_zones(context, objects) -> None:
+    kind = _manual_play_kind(context)
+    scene = getattr(context, "scene", None)
+    for obj in objects or []:
+        _paint_playground(obj, kind, scene)
+
+
 def _play_targets(context, prefer_selection: bool) -> list:
     """Выделенные площадки. Если выделен только поставленный объект, берём прошлый полигон."""
+    if prefer_selection:
+        return _manual_zone_meshes(context)
     selected = [obj for obj in _underlay_selection(context) if _playground_mesh(obj)]
     if selected:
         _remember_play_targets(selected)
         return selected
-    if prefer_selection:
-        return _remembered_play_targets()
     return _all_playground_meshes()
 
 
@@ -1980,8 +2136,10 @@ def refill_playgrounds(context, prefer_selection: bool = False) -> str:
     targets = _play_targets(context, prefer_selection)
     if not targets:
         if prefer_selection:
-            return "Выделите площадку, чтобы сменить расстановку"
+            return "Выделите полигон, чтобы поставить площадку"
         return "Площадок для расстановки нет"
+    if prefer_selection:
+        _paint_manual_zones(context, targets)
     edit = getattr(context, "mode", "OBJECT") == "EDIT_MESH"
     active = _context_active_object(context)
     islands = []
@@ -1994,8 +2152,9 @@ def refill_playgrounds(context, prefer_selection: bool = False) -> str:
         _keep_playground_selected(context, targets)
         return "Выберите полигоны площадки"
     glue = prefer_selection and len(islands) > 1 and (len(targets) > 1 or edit)
+    kind = _manual_play_kind(context) if prefer_selection else None
     total, hero_missing, filled = _fill_islands(
-        context, islands, targets, merge_nearby=False, glue_selected=glue,
+        context, islands, targets, kind=kind, merge_nearby=False, glue_selected=glue,
     )
     _keep_playground_selected(context, targets)
     if total:
@@ -2107,18 +2266,17 @@ def _furnish_underlay_bound(context, scene, should_cancel=None) -> tuple[str, bo
                 for kind, group in _auto_playground_groups(zones, scene):
                     if cancelled():
                         return "отменено", False
-                    group_islands = []
                     for obj in group:
-                        group_islands.extend(_mesh_islands(obj, False))
-                    try:
-                        count, missing, _filled = _fill_islands(
-                            context, group_islands, group, kind=kind, seed=seed_value,
-                        )
-                    except PlacementError as exc:
-                        failed = str(exc)
-                        continue
-                    placed += count
-                    hero_missing = hero_missing or missing
+                        _paint_playground(obj, kind, scene)
+                        try:
+                            count, missing, _filled = _fill_islands(
+                                context, _mesh_islands(obj, False), [obj], kind=kind, seed=seed_value,
+                            )
+                        except PlacementError as exc:
+                            failed = str(exc)
+                            continue
+                        placed += count
+                        hero_missing = hero_missing or missing
                 if failed and placed == 0:
                     notes.append(failed)
                     ok = False
@@ -2150,8 +2308,14 @@ def _furnish_underlay_bound(context, scene, should_cancel=None) -> tuple[str, bo
     return "Расставлено: " + ", ".join(notes), ok
 
 
+def _paint_playground(obj, kind: str, scene) -> None:
+    from .build_scene import paint_playground_object
+
+    paint_playground_object(obj, kind, scene)
+
+
 def _auto_playground_groups(zones, scene) -> list[tuple[str, list]]:
-    """Случайно — свой тип на полигон. Детские и спортивные — один каталог на все."""
+    """Тип берётся из переключателя, не из имени слоя. Случайно — свой тип на каждый полигон."""
     ordered = sorted(zones, key=lambda obj: str(obj.get("dxf_layer") or obj.name))
     mode = str(getattr(scene, "dwgreader_auto_play_kind", "random") or "random")
     seed_value = int(getattr(scene, "dwgreader_play_seed", 1))
@@ -2294,6 +2458,7 @@ class DWGREADER_OT_place_playground(Operator):
             if center is None:
                 raise PlacementError("У полигона нет площади")
             key = f"{obj.name}:{face_index}:{round(center[0], 1)}:{round(center[1], 1)}"
+            _paint_playground(obj, _manual_play_kind(context), context.scene)
             note = _place_playground_on(context, island_vertices, island_faces, key)
         except PlacementError as exc:
             _status(context, str(exc))
@@ -2307,6 +2472,7 @@ class DWGREADER_OT_place_playground(Operator):
         return {"FINISHED"}
 
     def _place_zones(self, context, zones) -> str:
+        _paint_manual_zones(context, _manual_zone_meshes(context))
         note = ""
         for vertices, faces, key, _height in zones:
             groups = face_groups(faces)
@@ -3120,7 +3286,16 @@ CLASSES = (
 
 
 def register() -> None:
-    global _MODEL_PREVIEWS
+    global _MODEL_PREVIEWS, _PLANT_LOCK, _PLANT_PENDING, _PLANT_AGAIN, _PLANT_WAIT_STARTED
+    _PLANT_LOCK = False
+    _PLANT_PENDING = False
+    _PLANT_AGAIN = False
+    _PLANT_WAIT_STARTED = 0.0
+    try:
+        if _on_plant_load not in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.append(_on_plant_load)
+    except Exception:
+        pass
     _MODEL_PREVIEWS = previews.new()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
@@ -3294,7 +3469,21 @@ def register() -> None:
 
 
 def unregister() -> None:
-    global _MODEL_PREVIEWS
+    global _MODEL_PREVIEWS, _PLANT_LOCK, _PLANT_PENDING, _PLANT_AGAIN, _PLANT_WAIT_STARTED
+    try:
+        if bpy.app.timers.is_registered(_plant_timer):
+            bpy.app.timers.unregister(_plant_timer)
+    except Exception:
+        pass
+    try:
+        if _on_plant_load in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.remove(_on_plant_load)
+    except Exception:
+        pass
+    _PLANT_LOCK = False
+    _PLANT_PENDING = False
+    _PLANT_AGAIN = False
+    _PLANT_WAIT_STARTED = 0.0
     if bpy.app.timers.is_registered(_preview_timer):
         bpy.app.timers.unregister(_preview_timer)
     if _MODEL_PREVIEWS is not None:

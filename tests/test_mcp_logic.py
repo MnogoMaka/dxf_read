@@ -96,6 +96,7 @@ class SceneInfoPayloadTests(unittest.TestCase):
         info = self.payload("Пусто", [_Obj("Куб", _Material("Бетон"))])
         self.assertFalse(info["truncated"])
         self.assertEqual(info["object_count"], 1)
+        self.assertEqual(info["shown"], 1)
         self.assertEqual(len(info["objects"]), 1)
         self.assertEqual(info["materials_count"], 1)
 

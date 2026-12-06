@@ -841,10 +841,19 @@ class PlaygroundLayerTests(unittest.TestCase):
         self.assertTrue(is_playground_layer("Детская площадка"))
         self.assertTrue(is_playground_layer("Игровая"))
         self.assertTrue(is_playground_layer("Спортивная площадка"))
+        self.assertTrue(is_playground_layer("Резиновая крошка"))
         self.assertFalse(is_playground_layer("Площадка ТБО"))
         self.assertFalse(is_playground_layer("Тротуар"))
         self.assertEqual(playground_fill_kind("Спортивная площадка"), "sports")
         self.assertEqual(playground_fill_kind("Детская площадка"), "children")
+        self.assertEqual(playground_fill_kind("Резиновая крошка"), "children")
+        from placement_math import playground_assets_for_kind
+        catalog = [
+            {"id": "swing", "playground_type": "children"},
+            {"id": "court", "playground_type": "sports"},
+        ]
+        self.assertEqual([item["id"] for item in playground_assets_for_kind(catalog, "children")], ["swing"])
+        self.assertEqual([item["id"] for item in playground_assets_for_kind(catalog, "sports")], ["court"])
         names = ["Детская", "Спортивная площадка", "Резина", "Игровая 2", "Спорт 2", "Площадка 3"]
         self.assertEqual(auto_playground_kinds(names, "children", 3), ["children"] * len(names))
         self.assertEqual(auto_playground_kinds(names, "sports", 3), ["sports"] * len(names))
@@ -857,7 +866,11 @@ class PlaygroundLayerTests(unittest.TestCase):
         from placement_math import is_playground_surface
 
         self.assertTrue(is_playground_surface("Резиновая крошка", ""))
+        self.assertFalse(is_playground_surface("Резиновая крошка", "tile"))
+        self.assertFalse(is_playground_surface("Площадка отдыха", ""))
+        self.assertFalse(is_playground_surface("Техническая площадка", ""))
         self.assertTrue(is_playground_surface("Детская площадка", ""))
+        self.assertFalse(is_playground_surface("Детская площадка", "tile"))
         self.assertFalse(is_playground_surface("Тротуар", "tile"))
         self.assertFalse(is_playground_surface("Площадка ТБО", "rubber"))
 
@@ -898,29 +911,31 @@ class BuildingFootprintTagTests(unittest.TestCase):
 
 
 class BuildingAreaUnitTests(unittest.TestCase):
-    def test_millimeter_rectangle_is_216_square_meters(self) -> None:
-        areas = areas_to_square_meters([18000 * 12000], [18000])
+    def test_explicit_millimeter_scale_is_squared(self) -> None:
+        # Прежний эталон сам решал, что сторона 18000 — миллиметры. Теперь масштаб передаётся явно.
+        areas = areas_to_square_meters([18000 * 12000], [18000], 0.001)
         self.assertAlmostEqual(areas[0], 216.0)
-        self.assertLess(areas[0], 10000)
+
+    def test_long_side_does_not_choose_millimeters(self) -> None:
+        areas = areas_to_square_meters([3000 * 1000], [3000])
+        self.assertAlmostEqual(areas[0], 3_000_000.0)
 
     def test_meter_rectangle_stays_below_10000(self) -> None:
         areas = areas_to_square_meters([40 * 25], [40])
         self.assertAlmostEqual(areas[0], 1000.0)
-        self.assertLess(areas[0], 10000)
 
     def test_large_meter_rectangle_stays_above_10000(self) -> None:
         areas = areas_to_square_meters([200 * 80], [200])
         self.assertAlmostEqual(areas[0], 16000.0)
-        self.assertGreaterEqual(areas[0], 10000)
 
-    def test_annex_uses_the_same_multiplier_as_the_tower(self) -> None:
+    def test_annex_uses_the_same_explicit_multiplier(self) -> None:
         areas = areas_to_square_meters(
             [18000 * 12000, 1500 * 1000],
             [18000, 1500],
+            0.001,
         )
         self.assertAlmostEqual(areas[0], 216.0)
         self.assertAlmostEqual(areas[1], 1.5)
-        self.assertTrue(all(area < 10000 for area in areas))
 
     def test_longer_side_uses_only_the_spot_faces(self) -> None:
         vertices = [

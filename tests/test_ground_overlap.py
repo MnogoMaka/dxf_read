@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import gzip
-import json
 import unittest
-from pathlib import Path
 
 from shapely.geometry import Polygon
 
 from dxf_read.config import PipelineSettings, use_settings
-from dxf_read.dxf import HatchPiece, _arrange_piece_polygons, arrange_hatch_faces_by_layer, pieces_from_cache
+from dxf_read.dxf import HatchPiece, _arrange_piece_polygons, arrange_hatch_faces_by_layer
 
 
 def _ring(*points: tuple[float, float]) -> list[tuple[float, float, float]]:
@@ -116,20 +113,10 @@ class GroundOverlapTests(unittest.TestCase):
 
 
 class ControlLawnTests(unittest.TestCase):
-    cache = Path(r"C:\Users\user\Documents\converter\ПЗУ Касимовская 33 (1)_geometry_cache.json.gz")
-    confirmed = Path(r"C:\Users\user\Documents\converter\_confirmed_layers.json")
-
     def test_contained_lawn_next_to_the_court_stays_green(self) -> None:
-        if not self.cache.is_file() or not self.confirmed.is_file():
-            self.skipTest("контрольный кэш не лежит в Documents\\converter")
-        with gzip.open(self.cache, "rt", encoding="utf-8") as handle:
-            payload = json.load(handle)
-        from dxf_read.dxf import GEOMETRY_CACHE_VERSION
-        if payload.get("version") != GEOMETRY_CACHE_VERSION:
-            self.skipTest("сохранённый кэш старой схемы отклоняется и строится заново при следующем чтении")
-        by_category = json.loads(self.confirmed.read_text(encoding="utf-8"))["by_category"]
+        from tests.corpus import load_control_pieces
+        pieces = load_control_pieces()
         with use_settings(PipelineSettings()):
-            pieces = pieces_from_cache(payload, by_category, "fills")
             arranged = arrange_hatch_faces_by_layer(pieces)
         original = None
         for piece in pieces:
@@ -164,16 +151,6 @@ class ControlLawnTests(unittest.TestCase):
             for polygon in _polygons(item[0])
         )
         self.assertGreater(rubber, 50.0)
-        folder = Path(__file__).resolve().parents[1] / "audit_artifacts" / "building_green_2026_12_03"
-        if folder.is_dir():
-            (folder / "stage_d_control.json").write_text(json.dumps({
-                "decision": "отдельный газон лежит внутри фонового тротуара, отверстие при извлечении не терялось",
-                "lawn_layer": "1 ГП_Штриховки_за ГПЗУ_газон",
-                "original_area_m2": round(original.area, 4),
-                "green_covers_seed_point": True,
-                "pavement_covers_seed_point": False,
-                "rubber_area_m2": round(rubber, 4),
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

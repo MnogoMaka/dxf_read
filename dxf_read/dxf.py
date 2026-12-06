@@ -89,70 +89,128 @@ def layer_leaf(name: str) -> str:
     return SHEET_PREFIX_RE.sub("", text).strip() or normalize_name(name)
 
 
-# $INSUNITS — единственный автоматический источник масштаба. Эвристика по длине
-# сегментов молча меняла настоящие миллиметры на метры на HATCH и мелких чертежах.
+# Метры на одну единицу чертежа. Код 6 — метры. Кода 0 и неизвестных кодов здесь нет:
+# их нельзя молча считать метрами.
 _INSUNITS_TO_M = {
     1: 0.0254,
     2: 0.3048,
     4: 0.001,
     5: 0.01,
+    6: 1.0,
     7: 1000.0,
     14: 0.1,
 }
 
 
+def unit_interpretation(insunits: int) -> tuple[float, str]:
+    """Метры на единицу чертежа и статус: header или unknown.
+
+    Размер объекта на статус не влияет. unknown оставляет число как есть,
+    дом ставится по этому контуру.
+    """
+    try:
+        code = int(insunits)
+    except (TypeError, ValueError):
+        return 1.0, "unknown"
+    scale = _INSUNITS_TO_M.get(code)
+    if scale is None:
+        return 1.0, "unknown"
+    return scale, "header"
+
+
 def unit_scale(insunits: int, median_segment: float = 0.0) -> float:
-    """Множитель к метрам по $INSUNITS; аргумент оставлен для совместимости вызовов."""
-    return _INSUNITS_TO_M.get(int(insunits), 1.0)
+    """Множитель к метрам. Второй аргумент не используется: длина сегмента единицы не выбирает."""
+    del median_segment
+    return unit_interpretation(insunits)[0]
 
 
-def _median_segment_length(document: Drawing) -> float:
-    lengths: list[float] = []
-    for entity in document.modelspace():
-        kind = entity.dxftype()
-        if kind == "LINE":
-            start, end = entity.dxf.start, entity.dxf.end
-            lengths.append(((start.x - end.x) ** 2 + (start.y - end.y) ** 2) ** 0.5)
-        elif kind == "LWPOLYLINE":
-            points = [(float(point[0]), float(point[1])) for point in entity.get_points("xy")]
-            for left, right in zip(points, points[1:]):
-                lengths.append(((left[0] - right[0]) ** 2 + (left[1] - right[1]) ** 2) ** 0.5)
-        if len(lengths) >= 2000:
-            break
-    if not lengths:
-        return 0.0
-    lengths.sort()
-    return lengths[len(lengths) // 2]
+def drawing_unit_status(document: Drawing) -> str:
+    """header — $INSUNITS известен; unknown — единицы не заданы."""
+    drawing_to_meters(document)
+    status = getattr(document, "_dwgreader_unit_status", None)
+    return status if status in {"header", "unknown"} else "unknown"
+
+
+def header_insunits(path: Path) -> int | None:
+    """Код $INSUNITS из шапки DXF. Тело чертежа не читается."""
+    try:
+        handle = Path(path).open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    with handle:
+        previous = ""
+        waiting = False
+        for raw in handle:
+            line = raw.strip()
+            if not waiting:
+                if line == "$INSUNITS":
+                    waiting = True
+                elif line == "ENTITIES" and previous == "2":
+                    return None
+                previous = line
+                continue
+            if line == "70":
+                continue
+            try:
+                return int(line)
+            except ValueError:
+                return None
+    return None
+
+
+def _export_unit_status(document: Drawing | None, unit_status: str | None) -> str:
+    """header из разбора, иначе из открытого чертежа. Без обоих — единицы неизвестны."""
+    if unit_status in {"header", "unknown"}:
+        return unit_status
+    if document is not None:
+        return drawing_unit_status(document)
+    return "unknown"
+
+
+def unit_status_for_cache(payload: Mapping[str, Any] | None, dxf_path: Path | None = None) -> str:
+    """Статус единиц из разбора. В старом разборе его нет — тогда читается шапка DXF."""
+    saved = str((payload or {}).get("unit_status") or "")
+    if saved in {"header", "unknown"}:
+        return saved
+    if dxf_path is not None and Path(dxf_path).is_file():
+        code = header_insunits(Path(dxf_path))
+        if code is not None:
+            return unit_interpretation(code)[1]
+    return "unknown"
 
 
 def drawing_to_meters(document: Drawing) -> float:
-    """Единицы чертежа → метры. Повторный вызов для того же документа ничего не считает заново."""
+    """Единицы чертежа → метры, один раз на документ.
+
+    Координаты после этого вызова — метры, если статус header.
+    При unknown множитель 1 и статус остаётся unknown.
+    """
     cached = getattr(document, "_dwgreader_unit_scale", None)
-    if isinstance(cached, float):
+    status = getattr(document, "_dwgreader_unit_status", None)
+    if isinstance(cached, float) and status in {"header", "unknown"}:
         return cached
     try:
         code = int(document.header.get("$INSUNITS", 0) or 0)
     except (TypeError, ValueError):
         code = 0
-    scale = unit_scale(code)
+    scale, status = unit_interpretation(code)
     try:
         setattr(document, "_dwgreader_unit_scale", scale)
+        setattr(document, "_dwgreader_unit_status", status)
     except (AttributeError, TypeError):
         pass
-    if scale != 1.0:
+    if status == "unknown":
+        _status("Единицы чертежа не заданы ($INSUNITS). Координаты оставлены как есть")
+    elif scale != 1.0:
         _status(f"Координаты чертежа переведены в метры (x{scale:g})")
     return scale
 
 
-def hidden_sheet_copies(
+def sheet_copy_candidates(
     names: Sequence[str],
     totals: Mapping[str, int] | None = None,
-) -> set[str]:
-    """Лишние копии «_Ном._пера__N».
-
-    Если есть слой без номера листа, копии скрыты. Если номера — единственная
-    геометрия, остаётся одна, самая наполненная.
-    """
+) -> list[dict[str, str]]:
+    """Суффикс листа и число объектов — только кандидаты, не доказательство копии."""
     counts = totals or {}
     plain: set[str] = set()
     copies: dict[str, list[str]] = {}
@@ -161,14 +219,26 @@ def hidden_sheet_copies(
             copies.setdefault(layer_leaf(name), []).append(str(name))
         else:
             plain.add(layer_leaf(name))
-    hidden: set[str] = set()
+    found: list[dict[str, str]] = []
     for leaf, group in copies.items():
-        if leaf in plain:
-            hidden.update(group)
-            continue
-        ranked = sorted(group, key=lambda item: (-int(counts.get(item, 0)), item))
-        hidden.update(ranked[1:])
-    return hidden
+        reason = "sheet_suffix_beside_plain" if leaf in plain else "fewer_objects_on_numbered_sheet"
+        for name in group:
+            found.append({
+                "layer": str(name),
+                "status": "unresolved",
+                "reason": reason,
+                "objects": str(int(counts.get(name, 0))),
+            })
+    return found
+
+
+def hidden_sheet_copies(
+    names: Sequence[str],
+    totals: Mapping[str, int] | None = None,
+) -> set[str]:
+    """Ничего не скрывает: суффикс и число объектов копию не доказывают."""
+    del names, totals
+    return set()
 
 
 def is_red_line_layer(name: str) -> bool:
@@ -209,22 +279,23 @@ def is_junk_layer(name: str) -> bool:
 
 
 def resolve_ground_category(name: str, category: str | None) -> str | None:
-    """Имя слоя важнее сохранённого типа: цветник, ограда и красные линии.
+    """Сохранённая категория не перебивается словом в имени.
 
-    Список слоёв в файле может хранить старый тип. Сборка смотрит имя заново.
+    Цветник, ограда и похожие слова — только подсказка, когда категории нет.
+    Фильтры omit_fences и omit_safety_zones остаются отдельным действием.
     """
+    if category in TARGET_OBJECT_TYPES:
+        if bool(getattr(config.settings(), "omit_fences", False)) and category == "fence":
+            return None
+        if bool(getattr(config.settings(), "omit_safety_zones", False)) and is_safety_zone_layer(name):
+            return None
+        return category
     if is_junk_layer(name):
         return None
     if is_flower_bed_layer(name):
         return "vegetation"
-    if bool(getattr(config.settings(), "omit_fences", False)) and (
-        category == "fence" or is_fence_layer(name)
-    ):
-        return None
-    if bool(getattr(config.settings(), "omit_safety_zones", False)) and is_safety_zone_layer(name):
-        return None
-    if category in TARGET_OBJECT_TYPES:
-        return category
+    if is_fence_layer(name) and not bool(getattr(config.settings(), "omit_fences", False)):
+        return "fence"
     return None
 
 
@@ -233,8 +304,13 @@ def is_generic_block_layer(name: str) -> bool:
     return layer_leaf(name) in GENERIC_BLOCK_LAYERS
 
 
-def is_area_polyline_layer(name: str) -> bool:
-    """Замкнутая полилиния на слое заливки пятна, не контур стен."""
+def is_area_polyline_layer(name: str, category: str | None = None) -> bool:
+    """Слова заливки не делают линию зданием. Замкнутость проверяет вызывающий.
+
+    Явная роль здания не превращает полилинию в пятно: для пятна нужен HATCH.
+    """
+    if category == "building":
+        return False
     text = layer_leaf(name)
     return any(token in text for token in config.settings().fill_polyline_tokens)
 
@@ -460,22 +536,11 @@ def _resolve_layer_name(raw: str, allowed: Mapping[str, str]) -> str | None:
     return _fuzzy_layer(key, allowed)
 
 
-def _prefer_layer(names: Sequence[str]) -> str:
-    clean = [name for name in names if not is_junk_layer(name)]
-    pool = list(clean or names)
-    return min(
-        pool,
-        key=lambda name: (
-            name.lower().startswith("output["),
-            "$0$" in name,
-            "|" in name,
-            len(name),
-        ),
-    )
-
-
 def _fuzzy_layer(key: str, allowed: Mapping[str, str]) -> str | None:
-    """Сопоставляет опечатку или хвост xref с реальным слоем."""
+    """Хвост xref или опечатка дают слой только когда кандидат один.
+
+    Полный путь остаётся идентичностью. Несколько хвостов — конфликт, не кратчайшее имя.
+    """
     leaf = layer_leaf(key)
     if len(leaf) < 4:
         return None
@@ -483,10 +548,17 @@ def _fuzzy_layer(key: str, allowed: Mapping[str, str]) -> str | None:
     for allowed_key, original in allowed.items():
         by_leaf.setdefault(layer_leaf(allowed_key), []).append(original)
     if leaf in by_leaf:
-        return _prefer_layer(by_leaf[leaf])
-    close = difflib.get_close_matches(leaf, list(by_leaf), n=1, cutoff=0.84)
+        names = list(dict.fromkeys(by_leaf[leaf]))
+        if len(names) == 1:
+            return names[0]
+        _note("conflict", "ambiguous_layer_name", names)
+        return None
+    close = difflib.get_close_matches(leaf, list(by_leaf), n=3, cutoff=0.84)
+    if len(close) == 1 and len(by_leaf[close[0]]) == 1:
+        return by_leaf[close[0]][0]
     if close:
-        return _prefer_layer(by_leaf[close[0]])
+        found = [name for item in close for name in by_leaf[item]]
+        _note("conflict", "ambiguous_layer_name", found)
     return None
 
 
@@ -1522,14 +1594,29 @@ def shapes_to_json(shapes: Sequence[Shape], path: str | Path, source: str = "") 
 # ФУНКЦИЯ 4.
 
 
+_BROAD_NAME_TOKENS = ("ЗАЛИВ", "ЗАПОЛН", "ПЛОЩАДК", "GRID", "TABLE", "C-ROAD-")
+
+
+def broad_name_candidates(name: str) -> list[str]:
+    """Широкие слова — повод посмотреть слой, не повод удалить его или назначить здание."""
+    text = layer_leaf(name)
+    return [token for token in _BROAD_NAME_TOKENS if token in text]
+
+
 def infer_layer_category(name: str) -> str | None:
-    """Тип объекта по хвосту имени слоя, без xref-префикса."""
+    """Подсказка профиля по хвосту имени. Несколько материалов сразу — не выбор первого."""
     if is_junk_layer(name):
         return None
     text = layer_leaf(name)
+    found: list[str] = []
     for category, tokens in LAYER_CATEGORY_HINTS:
         if any(token in text for token in tokens):
-            return category
+            found.append(category)
+    unique = list(dict.fromkeys(found))
+    if len(unique) == 1:
+        return unique[0]
+    if len(unique) > 1:
+        _note("conflict", "several_materials", [name, *unique])
     return None
 
 
@@ -1548,10 +1635,10 @@ def refine_layer_groups(
     for category, names in by_category.items():
         mapped = category if category in TARGET_OBJECT_TYPES else ""
         for name in names:
-            if name in seen or name in hidden or is_junk_layer(name):
+            if name in seen or name in hidden or not mapped:
                 continue
             seen.add(name)
-            guessed = resolve_ground_category(name, mapped or infer_layer_category(name))
+            guessed = resolve_ground_category(name, mapped)
             if guessed:
                 refined.setdefault(guessed, []).append(name)
     for name in all_layers or ():
@@ -1673,7 +1760,11 @@ def extract_classified_hatches(
         if entity_type in QUAD_TYPES:
             emit(entity, layer, chosen, block_path, host_id)
             return
-        if entity_type in {"LWPOLYLINE", "POLYLINE"} and is_area_polyline_layer(layer):
+        if (
+            entity_type in {"LWPOLYLINE", "POLYLINE"}
+            and _entity_is_closed(entity)
+            and is_area_polyline_layer(layer, chosen)
+        ):
             emit(entity, layer, chosen, block_path, host_id)
 
     for entity in document.modelspace():
@@ -1794,6 +1885,7 @@ def _curve_pieces_from_segments(
             continue
         if _path_span(outer) > max_span:
             skipped += 1
+            _note("geometry_error", "contour_span_exceeded", [layer])
             continue
         ring = [(point[0], point[1], 0.0) for point in outer]
         if len(ring) < 3:
@@ -1873,6 +1965,7 @@ def extract_curve_pieces(
     category_of, layer_to_category = _category_lookup(
         by_category, lock_groups, document, match_leaf=not lock_groups,
     )
+    extract_curve_pieces.diagnostics = _begin_run()
     scale = drawing_to_meters(document)
     max_span = config.settings().max_contour_span_m
     site_segments: list[tuple[tuple[float, float], tuple[float, float], str]] = []
@@ -1893,6 +1986,7 @@ def extract_curve_pieces(
                 continue
             if _path_span(points) > max_span:
                 skipped_frames += 1
+                _note("geometry_error", "contour_span_exceeded", [layer])
                 continue
             pairs = list(zip(points, points[1:]))
             if closed and len(points) >= 3:
@@ -1912,6 +2006,7 @@ def extract_curve_pieces(
         for outer, holes in _fill_rings(entity, scale):
             if _path_span(outer) > max_span:
                 skipped_frames += 1
+                _note("geometry_error", "contour_span_exceeded", [layer])
                 continue
             piece = _fill_contour_piece(category, layer, outer, holes, max_span, minimum, handle)
             if piece is not None:
@@ -1953,17 +2048,34 @@ def _keep_compact_copies(pieces: list[HatchPiece], radius: float) -> list[HatchP
     """
     del radius
     kept: list[HatchPiece] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: dict[tuple[str, str, str, str], HatchPiece] = {}
     for piece in pieces:
         polygons = _piece_polygons(piece)
         if not polygons:
             kept.append(piece)
             continue
         geometry = unary_union(polygons).normalize()
-        key = (piece.category, normalize_name(piece.layer), geometry.wkb_hex)
-        if key in seen:
+        identity = (piece.category, normalize_name(piece.layer), str(piece.host_id or ""), geometry.wkb_hex)
+        previous = seen.get(identity)
+        if previous is not None:
+            handles = getattr(previous, "source_handles", None)
+            if handles is None:
+                previous.source_handles = [str(previous.handle or "")]
+                handles = previous.source_handles
+            handles.append(str(piece.handle or ""))
+            _note("dropped_duplicate", "same_geometry_and_origin", [previous.handle, piece.handle, piece.layer])
             continue
-        seen.add(key)
+        same_shape = [
+            item for key, item in seen.items()
+            if key[0] == piece.category and key[1] == normalize_name(piece.layer) and key[3] == geometry.wkb_hex
+        ]
+        if same_shape:
+            _note(
+                "conflict",
+                "same_contour_different_origin",
+                [piece.handle, piece.host_id, *[str(item.host_id or "") for item in same_shape]],
+            )
+        seen[identity] = piece
         kept.append(piece)
     return kept
 
@@ -2029,22 +2141,17 @@ def _assign_orphan_rings(
         nearby_idx = [int(index) for index in tree.query(probe)]
         if not nearby_idx:
             continue
-        host_layer = ""
-        best = None
+        owners: list[int] = []
         for index in nearby_idx:
             polygon = building_polys[index]
-            try:
-                inside = polygon.covers(centroid) or polygon.contains(centroid)
-            except Exception:
-                continue
-            if not inside:
-                continue
-            distance = polygon.distance(centroid)
-            if best is None or distance < best:
-                best = distance
-                host_layer = building_layers[index]
-        if best is None:
+            # Радиус поиска уже отобрал соседей. Принадлежность — покрытие всей заливки, не центра.
+            if _cover_ratio(polygon, geom) >= 0.99:
+                owners.append(index)
+        if len(owners) != 1:
+            if len(owners) > 1:
+                _note("conflict", "orphan_fill_several_owners", [handle])
             continue
+        host_layer = building_layers[owners[0]]
         pieces.append(HatchPiece(
             category="building",
             layer=host_layer,
@@ -2199,6 +2306,7 @@ def _piece_polygons(piece: HatchPiece) -> list[ShapelyPolygon]:
     try:
         geom = ShapelyPolygon(outer, holes)
     except Exception:
+        _note("geometry_error", "invalid_ring", [piece.layer, piece.handle])
         return []
     if geom.is_empty:
         return []
@@ -2413,6 +2521,8 @@ def _detail_hint(layer: str) -> bool:
         or "крыльц" in folded
         or "лестниц" in folded
         or "навес" in folded
+        or "козыр" in folded
+        or "ступен" in folded
     )
 
 
@@ -2425,10 +2535,45 @@ def _cover_ratio(container: BaseGeometry, inner: BaseGeometry) -> float:
         return 0.0
 
 
+@dataclass
+class RunDiagnostics:
+    """Решения одного запуска. Следующий запуск получает новый объект."""
+
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    undefined: list[dict[str, Any]] = field(default_factory=list)
+    ground_notes: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _begin_run() -> RunDiagnostics:
+    diag = RunDiagnostics()
+    _building_polygon_roles.diagnostics = diag
+    _building_polygon_roles.conflicts = diag.conflicts
+    _building_polygon_roles.undefined = diag.undefined
+    _arrange_piece_polygons.diagnostics = diag
+    _arrange_piece_polygons.ground_notes = diag.ground_notes
+    return diag
+
+
+def _note(status: str, reason: str, sources: Sequence[str]) -> None:
+    diag = getattr(_building_polygon_roles, "diagnostics", None)
+    if not isinstance(diag, RunDiagnostics):
+        return
+    diag.decisions.append({
+        "status": status,
+        "reason": reason,
+        "sources": [str(item) for item in sources if str(item)],
+    })
+
+
 def _building_polygon_roles(
     pieces: Sequence[HatchPiece],
+    *,
+    fresh: bool = True,
 ) -> list[tuple[ShapelyPolygon, HatchPiece, str, str]]:
     """Пятно, деталь внутри него или выступающая часть. Размер сам по себе роль не даёт."""
+    if fresh or not isinstance(getattr(_building_polygon_roles, "diagnostics", None), RunDiagnostics):
+        _begin_run()
     minimum = config.settings().min_arrangement_area_m2
     records: list[tuple[ShapelyPolygon, HatchPiece, str, str]] = []
     for piece in pieces:
@@ -2439,10 +2584,19 @@ def _building_polygon_roles(
                 records.append((polygon, piece, _source_id(piece, index), "footprint"))
     if not records:
         return []
-    _building_polygon_roles.conflicts = []
-    _building_polygon_roles.undefined = []
     tree = STRtree([polygon for polygon, _piece, _sid, _role in records])
+    host_union: dict[str, BaseGeometry] = {}
+    for polygon, piece, _source, _role in records:
+        if not _detail_hint(piece.layer):
+            owner = piece.host_id or _source
+            host_union.setdefault(owner, []).append(polygon)
+    host_union = {host: unary_union(parts) for host, parts in host_union.items()}
     resolved: list[tuple[ShapelyPolygon, HatchPiece, str, str]] = []
+
+    def emit(geometry: BaseGeometry, piece: HatchPiece, source: str, role: str) -> None:
+        for part in _iter_shapely_polygons(geometry):
+            if part.area >= minimum:
+                resolved.append((part, piece, source, role))
     for index, (polygon, piece, source, _role) in enumerate(records):
         same_host: list[tuple[str, float]] = []
         foreign: list[tuple[str, float]] = []
@@ -2462,8 +2616,13 @@ def _building_polygon_roles(
                     continue
                 if forward >= 0.9 and backward < 0.9:
                     contained = True
-                elif forward >= 0.9 and backward >= 0.9 and other_source < source:
-                    contained = True
+                elif forward >= 0.9 and backward >= 0.9:
+                    if polygon.symmetric_difference(other).area <= 1e-4:
+                        if other_index < index:
+                            contained = True
+                            _note("dropped_duplicate", "same_host_duplicate_fill", [source, other_source])
+                    else:
+                        _note("conflict", "mutual_cover", [source, other_source])
                 continue
             touches = forward > 0 or polygon.distance(other) <= 1e-6
             if same and touches:
@@ -2472,34 +2631,37 @@ def _building_polygon_roles(
                 foreign.append((other_source, forward))
         if not _detail_hint(piece.layer):
             role = "detail" if contained else "footprint"
-        else:
-            same_ids = sorted({item[0] for item in same_host})
-            foreign_ids = sorted({item[0] for item in foreign})
-            if len(same_ids) == 1:
-                ratio = max(item[1] for item in same_host if item[0] == same_ids[0])
-                role = "detail" if ratio >= 0.9 else "part"
-            elif len(same_ids) > 1:
-                role = "part"
-                _building_polygon_roles.conflicts.append({"source": source, "candidates": same_ids})
-            elif len(foreign_ids) == 1:
-                role = "detail"
-            elif len(foreign_ids) > 1:
-                role = "part"
-                _building_polygon_roles.conflicts.append({"source": source, "candidates": foreign_ids})
-            else:
-                role = "part"
-                host_has_footprint = any(
-                    not _detail_hint(other_piece.layer)
-                    and bool(piece.host_id)
-                    and other_piece.host_id == piece.host_id
-                    for _polygon, other_piece, _other_source, _other_role in records
-                )
-                if not host_has_footprint:
-                    _building_polygon_roles.undefined.append({
-                        "source": source,
-                        "message": "Опорный контур не определён",
-                    })
-        resolved.append((polygon, piece, source, role))
+            emit(polygon, piece, source, role)
+            continue
+        owners = [
+            host for host, union in host_union.items()
+            if _cover_ratio(union, polygon) >= 0.9
+        ]
+        if len(owners) > 1:
+            _building_polygon_roles.conflicts.append({
+                "source": source, "candidates": owners, "status": "conflict", "reason": "several_owners",
+            })
+            _note("conflict", "several_owners", [source, *owners])
+            emit(polygon, piece, source, "part")
+            continue
+        if len(owners) == 1:
+            union = host_union[owners[0]]
+            interior = polygon.intersection(union)
+            exterior = polygon.difference(union)
+            emit(interior, piece, source, "detail")
+            emit(exterior, piece, source, "part")
+            _note("building_detail", "inside_confirmed_footprint", [source, owners[0]])
+            continue
+        host_has_footprint = bool(piece.host_id) and piece.host_id in host_union
+        if not host_has_footprint:
+            _building_polygon_roles.undefined.append({
+                "source": source,
+                "status": "unresolved",
+                "reason": "no_confirmed_footprint",
+                "message": "Опорный контур не определён",
+            })
+            _note("unresolved", "no_confirmed_footprint", [source])
+        emit(polygon, piece, source, "part")
     return resolved
 
 
@@ -2596,6 +2758,7 @@ def _nested_green_keeps_face(
 def _arrange_piece_polygons(
     pieces: Sequence[HatchPiece],
 ) -> list[tuple[BaseGeometry, str, str, str]]:
+    diag = _begin_run()
     minimum = config.settings().min_arrangement_area_m2
     labeled: list[tuple[ShapelyPolygon, str, str, str, str]] = []
     for piece in pieces:
@@ -2604,8 +2767,8 @@ def _arrange_piece_polygons(
         for index, polygon in enumerate(_piece_polygons(piece)):
             if polygon.area >= minimum:
                 labeled.append((polygon, piece.category, piece.layer, "", _source_id(piece, index)))
-    building = _building_polygon_roles(pieces)
-    undefined = list(getattr(_building_polygon_roles, "undefined", []))
+    building = _building_polygon_roles(pieces, fresh=False)
+    undefined = list(diag.undefined)
     if undefined:
         print(f"  опорный контур не определён: {len(undefined)} частей без пятна")
     kept_aside = [record for record in building if record[3] in {"detail", "part"}]
@@ -2628,6 +2791,7 @@ def _arrange_piece_polygons(
         faces = [face for face in polygonize(noded) if face.area >= minimum] if noded is not None else []
     except Exception:
         faces = []
+        _note("geometry_error", "polygonize_failed", [])
 
     if not faces:
         fallback = [(polygon, category, layer, role, source) for polygon, category, layer, role, source in labeled]
@@ -2640,7 +2804,7 @@ def _arrange_piece_polygons(
     sources = [polygon for polygon, _category, _layer, _role, _source in labeled]
     tree = STRtree(sources) if sources else None
     background_pairs, ground_notes = _background_pavement_pairs(labeled)
-    _arrange_piece_polygons.ground_notes = ground_notes
+    diag.ground_notes.extend(ground_notes)
     arranged: list[tuple] = []
     for face in faces:
         point = face.representative_point()
@@ -2663,19 +2827,28 @@ def _arrange_piece_polygons(
             def inside_larger(item) -> bool:
                 return any(
                     other is not item
-                    and other[0].area > item[0].area
                     and _cover_ratio(other[0], item[0]) >= 0.9
+                    and _cover_ratio(item[0], other[0]) < 0.9
                     for other in footprints
                 )
             inner = [item for item in footprints if inside_larger(item)]
-            if inner:
-                _polygon, category, layer, role, source = min(inner, key=lambda item: (item[0].area, item[4]))
+            if len(inner) == 1:
+                _polygon, category, layer, role, source = inner[0]
+            elif len(inner) > 1 or len(footprints) > 1:
+                _note("conflict", "overlapping_footprints", [item[4] for item in footprints])
+                _polygon, category, layer, role, source = footprints[0]
+                role = "part"
             else:
-                _polygon, category, layer, role, source = min(footprints, key=lambda item: (-item[0].area, item[4]))
+                _polygon, category, layer, role, source = footprints[0]
         elif nested_green is not None:
             _polygon, category, layer, role, source = nested_green
         elif all(item[1] == "building" for item in covering):
-            _polygon, category, layer, role, source = min(covering, key=lambda item: item[4])
+            if len(covering) == 1:
+                _polygon, category, layer, role, source = covering[0]
+            else:
+                _note("conflict", "overlapping_buildings", [item[4] for item in covering])
+                _polygon, category, layer, role, source = covering[0]
+                role = "part"
         else:
             _polygon, category, layer, role, source = max(
                 covering, key=lambda item: ARRANGEMENT_PRIORITY.get(item[1], 0),
@@ -2683,9 +2856,35 @@ def _arrange_piece_polygons(
         arranged.append((face, category, layer, role, source))
     arranged.extend(
         (polygon, piece.category, piece.layer, role, source)
-        for polygon, piece, source, role in kept_aside
+        for polygon, piece, source, role in _trim_volumes_by_pavement(kept_aside, labeled, minimum)
     )
     return _merge_arranged(arranged)
+
+
+def _trim_volumes_by_pavement(kept_aside, labeled, minimum: float):
+    """Дорога вырезает навес, крыльцо и козырёк. Пятно дома и скрытые части не трогает."""
+    from dxf_read.building_contract import confirmed_volume
+
+    pavement = [polygon for polygon, category, _layer, _role, _source in labeled if category == "pavement"]
+    if not pavement:
+        return kept_aside
+    cover = unary_union(pavement)
+    if cover.is_empty:
+        return kept_aside
+    trimmed = []
+    for polygon, piece, source, role in kept_aside:
+        if role != "part" or not confirmed_volume(piece.layer):
+            trimmed.append((polygon, piece, source, role))
+            continue
+        try:
+            remain = polygon.difference(cover)
+        except Exception:
+            trimmed.append((polygon, piece, source, role))
+            continue
+        for part in _iter_shapely_polygons(remain):
+            if part.area >= minimum:
+                trimmed.append((part, piece, source, role))
+    return trimmed
 
 
 def _earcut_polygon(polygon: ShapelyPolygon) -> tuple[Any, Any]:
@@ -2774,10 +2973,10 @@ def _entity_center(entity: DXFEntity) -> tuple[float, float] | None:
 
 
 def _is_fill_entity(entity: DXFEntity, layer: str) -> bool:
+    """Заливка — HATCH или сплошная грань. Замкнутая линия сама по себе заливкой не считается."""
+    del layer
     entity_type = entity.dxftype()
-    if entity_type in FILL_TYPES or entity_type in QUAD_TYPES:
-        return True
-    return entity_type in {"LWPOLYLINE", "POLYLINE"} and is_area_polyline_layer(layer) and _entity_is_closed(entity)
+    return entity_type in FILL_TYPES or entity_type in QUAD_TYPES
 
 
 def _is_closed_contour(entity: DXFEntity) -> bool:
@@ -3222,6 +3421,8 @@ def collect_geometry_cache(document: Drawing, source: Path) -> dict[str, Any]:
         if entity_type in CURVE_TYPES:
             for points, closed in _flattened_paths(entity, scale):
                 if len(points) < 2 or _path_span(points) > max_span:
+                    if len(points) >= 2:
+                        _note("geometry_error", "contour_span_exceeded", [layer])
                     continue
                 pairs = list(zip(points, points[1:]))
                 if closed and len(points) >= 3:
@@ -3255,6 +3456,7 @@ def collect_geometry_cache(document: Drawing, source: Path) -> dict[str, Any]:
         "version": GEOMETRY_CACHE_VERSION,
         "stamp": _file_stamp(source),
         "settings": _cache_settings(),
+        "unit_status": drawing_unit_status(document),
         "layers": sorted(layer_names),
         "fills": fills,
         "curves": curves,
@@ -3343,7 +3545,10 @@ def pieces_from_cache(
         category: [name for name in names if wants(name, "curves")]
         for category, names in by_category.items()
     }
+    diag = _begin_run()
+    pieces_from_cache.diagnostics = diag
     if payload.get("version") not in (None, GEOMETRY_CACHE_VERSION):
+        _note("unrecognized", "incompatible_cache", [str(payload.get("version"))])
         return []
     pieces: list[HatchPiece] = []
     if any(fill_groups.values()):
@@ -3362,7 +3567,7 @@ def pieces_from_cache(
                 pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
             elif kind == "q" and chosen:
                 pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
-            elif kind == "p" and chosen and is_area_polyline_layer(stored_layer):
+            elif kind == "p" and chosen and is_area_polyline_layer(stored_layer, chosen):
                 pieces.append(HatchPiece(chosen, stored_layer, outer_xyz, hole_xyz, handle, block_path, host_id))
             elif (
                 kind == "h"
@@ -3372,6 +3577,10 @@ def pieces_from_cache(
                 and not is_junk_layer(str(layer))
             ):
                 orphan_rings.append((outer_xyz, hole_xyz, str(handle or ""), block_path))
+            elif not chosen and is_junk_layer(str(layer)):
+                _note("excluded_by_user", "junk_layer", [str(layer), str(handle or "")])
+            elif not chosen and kind == "h":
+                _note("unrecognized", "no_category", [str(layer), str(handle or "")])
         _assign_orphan_rings(pieces, orphan_rings)
     if any(curve_groups.values()):
         category_of, layer_to_category = _category_lookup(
@@ -3418,6 +3627,7 @@ def pieces_from_cache(
                 if category is None or per_layer.get(normalize_name(resolved), source_mode) != "curves":
                     continue
                 if _path_span(outer) > max_span:
+                    _note("geometry_error", "contour_span_exceeded", [resolved])
                     continue
                 piece = _fill_contour_piece(
                     category, resolved, outer, holes or [], max_span, minimum, str(handle or ""),
@@ -3452,11 +3662,14 @@ def run_pipeline(
     entity_totals: dict[str, int] = {}
     if lock_groups and by_category is not None and not draw_preview:
         cached = load_geometry_cache(out, source_file)
+    cached_units = None
     if cached is not None:
         _status("Сборка из сохранённого разбора, чертёж повторно не читается")
         print(f"Сохранённый разбор: {_geometry_cache_path(out, source_file).name}")
         source = source_file
         layers = list(cached.get("layers") or [])
+        dxf_path = (out / "_dxf") / f"{source_file.stem}.dxf"
+        cached_units = unit_status_for_cache(cached, dxf_path if dxf_path.is_file() else None)
     else:
         document = open_drawing(path, dxf_dir=out / "_dxf", oda_exe=oda or None)
         source = _drawing_path(document, path)
@@ -3581,6 +3794,7 @@ def run_pipeline(
         prepared_pieces=prepared,
         source_label=source,
         surface_textures=surface_textures,
+        unit_status=cached_units,
     )
     return {
         "dxf": str(source),
@@ -3606,6 +3820,7 @@ def export_blender_underlay(
     prepared_pieces: list[HatchPiece] | None = None,
     source_label: str | Path | None = None,
     surface_textures: Mapping[str, str] | None = None,
+    unit_status: str | None = None,
 ) -> dict[str, Any]:
     """
     Каждый слой AutoCAD становится отдельной коллекцией. Без выдавливания:
@@ -3711,13 +3926,19 @@ def export_blender_underlay(
         if texture:
             record["texture"] = texture
         if category == "building" and not visible_in_underlay(record):
-            diagnostic_buildings.append({
+            diagnostic = {
                 "dxf_layer": layer,
                 "category": category,
                 "building_role": role,
                 "polygon_areas": polygon_areas,
                 "triangle_count": len(triangles),
-            })
+            }
+            if role == "part":
+                diagnostic["rings"] = [
+                    [[round(float(x), 4), round(float(y), 4)] for x, y in polygon.exterior.coords]
+                    for polygon in _iter_shapely_polygons(geometry)
+                ]
+            diagnostic_buildings.append(diagnostic)
             print(f"  слой {layer!r}: роль {role or 'без роли'}, в видимую подложку не входит")
             continue
         layers_payload.append(record)
@@ -3725,7 +3946,7 @@ def export_blender_underlay(
 
     payload = {
         "source": str(source),
-        "units": "meters",
+        "units": "meters" if _export_unit_status(document, unit_status) == "header" else "unknown",
         "kind": "hatch_underlay",
         "scale": scale,
         "origin_mode": origin_mode,

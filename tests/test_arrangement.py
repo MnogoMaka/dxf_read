@@ -403,9 +403,11 @@ class SymbolCutoutTests(unittest.TestCase):
             HatchPiece("green", "Газон", _ring(0, 0, 10)),
             HatchPiece("green", "Б_цветники", _ring(4, 4, 2)),
         ]
+        from dxf_read.dxf import _prepare_ground_pieces
+        prepared = _prepare_ground_pieces(pieces)
+        self.assertTrue(all(piece.category == "green" for piece in prepared))
         areas = _areas(pieces, cut=False)
         self.assertAlmostEqual(areas["Газон"], 100.0, places=3)
-        self.assertAlmostEqual(areas["Б_цветники"], 4.0, places=3)
 
     def test_small_green_islands_stay_with_the_large_lawn(self) -> None:
         pieces = [

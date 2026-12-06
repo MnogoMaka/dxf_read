@@ -244,13 +244,33 @@ class FinishTests(unittest.TestCase):
 
 
 def _load_chat_view():
-    bpy = sys.modules["bpy"]
-    bpy.props.CollectionProperty = lambda **_kwargs: None
+    bpy = sys.modules.get("bpy")
+    if bpy is None:
+        bpy = types.ModuleType("bpy")
+        sys.modules["bpy"] = bpy
+    props = getattr(bpy, "props", None)
+    if props is None:
+        props = types.ModuleType("bpy.props")
+        sys.modules["bpy.props"] = props
+        bpy.props = props
+    for name in ("CollectionProperty", "StringProperty", "BoolProperty"):
+        if not hasattr(props, name):
+            setattr(props, name, lambda **_kwargs: None)
+    bpy_types = getattr(bpy, "types", None)
+    if bpy_types is None:
+        bpy_types = types.ModuleType("bpy.types")
+        sys.modules["bpy.types"] = bpy_types
+        bpy.types = bpy_types
+    if not hasattr(bpy_types, "Operator"):
+        class Operator:
+            pass
+
+        bpy_types.Operator = Operator
 
     class _FileHandler:
         pass
 
-    bpy.types.FileHandler = _FileHandler
+    bpy_types.FileHandler = _FileHandler
     blf = types.ModuleType("blf")
     gpu = types.ModuleType("gpu")
     gpu.state = types.SimpleNamespace()

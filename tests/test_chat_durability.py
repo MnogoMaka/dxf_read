@@ -104,6 +104,18 @@ class DurabilityTests(unittest.TestCase):
         ids = {chat["id"] for chat in real_read()}
         self.assertEqual(ids, {"a", "b", "c"})
 
+    def test_stale_lock_does_not_block_the_save(self) -> None:
+        lock = self.root / "chats.lock"
+        lock.write_text("stale", encoding="utf-8")
+        previous = scene_chat._CHATS_LOCK_WAIT
+        scene_chat._CHATS_LOCK_WAIT = 0.0
+        try:
+            self.assertTrue(scene_chat.store_chat("a", [{"role": "user", "text": "привет"}]))
+        finally:
+            scene_chat._CHATS_LOCK_WAIT = previous
+        self.assertIn("a", {chat["id"] for chat in scene_chat._read_chats()})
+        self.assertFalse(lock.exists())
+
     def test_save_as_does_not_drop_the_reply(self) -> None:
         scene = _Scene()
         scene.dwgreader_chat_log = json.dumps([{"role": "user", "text": "вопрос"}], ensure_ascii=False)

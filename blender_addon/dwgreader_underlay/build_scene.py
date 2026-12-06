@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextvars
 import json
+import sys
 from pathlib import Path
 
 import bpy
 from mathutils import Quaternion, Vector
 
-from .placement_math import cluster_boxes, tagged_mesh_parts
+from .placement_math import cluster_boxes, is_playground_layer, playground_fill_kind, tagged_mesh_parts
 
 
 ROOT_NAME = "SITE_UNDERLAY"
@@ -30,6 +31,44 @@ def surface_texture_key(assigned: str | None) -> str | None:
     if key in SURFACE_TEXTURES:
         return key
     return None
+
+
+# Пятно площадки красится само, без текстуры покрытия. Отдых и техника сюда не входят.
+PLAYGROUND_DRAW = {
+    "children": (1.0, 0.85, 0.1),
+    "sports": (0.25, 0.55, 0.95),
+}
+
+
+def playground_draw(layer_name: str) -> tuple[str, list[float]] | None:
+    """Жёлтый для детской площадки, голубой для спортивной. Иначе цвет слоя не трогается."""
+    if not is_playground_layer(layer_name):
+        return None
+    kind = playground_fill_kind(layer_name)
+    red, green, blue = PLAYGROUND_DRAW[kind]
+    return kind, [red, green, blue]
+
+
+def paint_playground_object(obj, kind: str, scene=None) -> None:
+    """Красит полигон цветом выбранного типа. Общий материал слоя не перекрашивается."""
+    color = PLAYGROUND_DRAW.get(str(kind or ""))
+    if color is None:
+        return
+    material = ensure_material(f"playground_{kind}", [color[0], color[1], color[2]], None, scene)
+    data = getattr(obj, "data", None)
+    slots = getattr(data, "materials", None)
+    if slots is not None:
+        try:
+            slots.clear()
+        except Exception:
+            while len(slots):
+                slots.pop()
+        slots.append(material)
+    obj.color = (color[0], color[1], color[2], 1.0)
+    try:
+        obj["playground_kind"] = str(kind)
+    except Exception:
+        pass
 
 
 def safe_name(text: str, fallback: str = "NO_LAYER") -> str:
@@ -510,6 +549,14 @@ def layer_parts(layer: dict, vertices, faces, split_mode: str, part_gap_m: float
     return tagged_mesh_parts(vertices, faces, split_mode, float(part_gap_m), counts, areas)
 
 
+def _ensure_vendor_path() -> None:
+    """Библиотеки появляются после включения аддона, поэтому путь ставим перед импортом."""
+    vendor = Path(__file__).resolve().parent / "vendor"
+    folder = str(vendor)
+    if vendor.is_dir() and folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
 def build(
     json_path: Path,
     part_gap_m: float = LAYER_PART_GAP_M,
@@ -519,6 +566,7 @@ def build(
     root_name: str | None = None,
     clear_existing: bool = True,
 ) -> int:
+    _ensure_vendor_path()
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     root_name = str(root_name or payload.get("root_collection") or ROOT_NAME)
     origin = payload.get("origin") or [0.0, 0.0]
@@ -528,6 +576,7 @@ def build(
     root["origin_x"] = float(origin[0])
     root["origin_y"] = float(origin[1])
     root["scale"] = float(payload.get("scale") or 1.0)
+    root["units"] = str(payload.get("units") or "unknown")
     root["split_mode"] = split_mode
     if split_mode not in SPLIT_MODES:
         split_mode = "polygon"
@@ -556,8 +605,13 @@ def build(
             continue
 
         parts = layer_parts(layer, vertices, faces, split_mode, part_gap_m)
-        texture_key = surface_texture_key(layer.get("texture"))
-        material = ensure_material(category, color, texture_key, scene)
+        paint = playground_draw(dxf_layer)
+        texture_key = None if paint is not None else surface_texture_key(layer.get("texture"))
+        if paint is not None:
+            kind, color = paint
+            material = ensure_material(f"playground_{kind}", color, None, scene)
+        else:
+            material = ensure_material(category, color, texture_key, scene)
         textured = texture_key is not None and str(material.get("dwgreader_surface") or "") == texture_key
         tile_m = SURFACE_TEXTURES[texture_key][1] if textured else None
         rgb = (list(color) + [0.55, 0.55, 0.55])[:3]
@@ -575,9 +629,11 @@ def build(
             obj.color = color_rgba
             obj["dxf_layer"] = dxf_layer
             obj["category"] = category
-            decision = building_admission(layer.get("building_role"), category)
+            decision = building_admission(layer.get("building_role"), category, layer.get("dxf_layer"))
             if decision == "foundation":
                 obj["building_role"] = "footprint"
+            elif decision == "volume":
+                obj["building_role"] = "part"
             elif decision == "legacy":
                 obj["building_role"] = "legacy"
                 obj["dwgreader_rebuild_hint"] = "Перестройте подложку: роль пятна не указана"
